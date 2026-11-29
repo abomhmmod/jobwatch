@@ -2534,5 +2534,6 @@
     "سيترا — دليل مستقلّ غير رسميّ (sytra.me)|": 0
   },
   "first_done": true,
-  "last_run": "2026-11-29T09:43:21"
+  "last_run": "2026-11-29T09:43:21",
+  "scan_failing": true
 }
