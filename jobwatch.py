@@ -2,16 +2,13 @@
 """
 JobWatch — متتبّع الوظائف الحكومية في حماة، يرسل الجديد إلى بوت تيلغرام.
 
-  python jobwatch.py              تشغيل عاديّ (تشغّله جدولة المهام)
+  python jobwatch.py              فحص (يشغّله GitHub Actions؛ انظر .github/workflows/jobwatch.yml)
   python jobwatch.py --test       رسالة تجريبية إلى البوت
-  python jobwatch.py --fb-login   نافذة فيسبوك لتسجيل الدخول مرّة واحدة
-  python jobwatch.py --fb-find "اسم"   البحث عن روابط صفحات فيسبوك
 """
-import base64, email.utils, hashlib, html, io, json, logging, os, random, re, sys, time
+import email.utils, hashlib, html, io, json, logging, os, re, sys, time
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import quote
 
 import requests
 from bs4 import BeautifulSoup
@@ -20,7 +17,6 @@ import ai
 
 BASE = Path(__file__).resolve().parent
 CFG_PATH, STATE_PATH = BASE / 'config.json', BASE / 'state.json'
-FB_PROFILE = BASE / 'fb_profile'
 UA = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
                     '(KHTML, like Gecko) Chrome/130.0 Safari/537.36 Edg/130.0'}
 _handlers = [logging.FileHandler(BASE / 'jobwatch.log', encoding='utf-8')]
@@ -33,14 +29,6 @@ try:
 except Exception:
     pass
 
-
-def browser_channel(cfg=None):
-    """قناة متصفّح playwright: من JOBWATCH_BROWSER_CHANNEL أو browser_channel في الإعدادات،
-    وإلّا msedge على ويندوز وchromium المرفق مع playwright على غيره."""
-    ch = os.environ.get('JOBWATCH_BROWSER_CHANNEL') or (cfg or {}).get('browser_channel')
-    if ch is None:
-        ch = 'msedge' if sys.platform == 'win32' else 'chromium'
-    return None if ch in ('', 'chromium', 'bundled') else ch
 
 # ------------------------------------------------------------------ تطبيع النصّ العربيّ
 DIGITS = str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789')
@@ -311,17 +299,21 @@ def collect_tawzeef(src, cutoff, seen=frozenset()):
 
 
 # ------------------------------------------------------------------ المصادر: صفحة تُراقَب حتى تظهر فيها وظائف
+def page_text(doc):
+    """نصّ الصفحة كما يقرؤه الزائر: ما في <main> (وإلّا <body>)، بلا سكربتات ولا أنماط ولا قوالب،
+    فعبارة «لا توجد وظائف» التي تحملها ترجمات السكربت لا تُحسب إلّا إن ظهرت في الصفحة نفسها."""
+    soup = BeautifulSoup(doc, 'html.parser')
+    for t in soup(['script', 'style', 'noscript', 'template']):
+        t.decompose()
+    root = soup.select_one('main') or soup.body or soup
+    return root.get_text('\n')
+
+
 def collect_webpage(src, cutoff, seen=frozenset()):
-    from playwright.sync_api import sync_playwright
-    with sync_playwright() as p:
-        b = p.chromium.launch(channel=browser_channel(src), headless=True)
-        try:
-            pg = b.new_page()
-            pg.goto(src['url'], timeout=90000, wait_until='networkidle')
-            pg.wait_for_timeout(4000)
-            text = pg.inner_text('main') if pg.locator('main').count() else pg.inner_text('body')
-        finally:
-            b.close()
+    # صفحة moad.gov.sy تأتي كاملةً من الخادم، فلا حاجة إلى متصفّح.
+    r = requests.get(src['url'], headers=UA, timeout=60)
+    r.raise_for_status()
+    text = page_text(r.text)
     if norm(src['empty_marker']) in norm(text):
         return []
     body = text.split(src.get('start_after', ''), 1)[-1] if src.get('start_after') else text
@@ -711,120 +703,6 @@ def ensure_chat_id(cfg):
     return False
 
 
-# ------------------------------------------------------------------ فيسبوك
-class FBLoggedOut(Exception):
-    pass
-
-
-FB_RECENT = base64.b64encode(json.dumps(
-    {'recent_posts:0': json.dumps({'name': 'recent_posts', 'args': ''})}).encode()).decode()
-FB_JS = """els => els.filter(e => !e.parentElement.closest('div[role=article]')).map(e => [
-  e.innerText,
-  (Array.from(e.querySelectorAll('a[href]')).map(a => a.href)
-     .find(h => /\\/posts\\/|story_fbid|\\/permalink\\/|\\/videos\\/|\\/photos?\\//.test(h)) || '').split('?__cft__')[0]
-])"""
-
-
-FB_DATE = re.compile(rf'(\d{{1,2}}) ({MONTH_RE}) (\d{{4}})')
-
-
-def fb_key(text):
-    keep = [l for l in text.splitlines() if len(l.strip()) > 25 and 'منذ' not in l and 'الساعة' not in l]
-    body = re.sub(r'\d', '', norm(' '.join(keep) or text))
-    return hashlib.sha1(body[:150].encode('utf-8')).hexdigest()[:12]
-
-
-def fb_date(text):
-    m = FB_DATE.search(norm(text[:300]))
-    d = mkdate(int(m[3]), MONTHS[m[2]], int(m[1])) if m else None
-    return datetime(d.year, d.month, d.day, tzinfo=timezone.utc) if d else None
-
-
-def fb_context(p, headless):
-    return p.chromium.launch_persistent_context(
-        str(FB_PROFILE), channel=browser_channel(), headless=headless, locale='ar',
-        viewport=None if not headless else {'width': 1280, 'height': 2200},
-        no_viewport=not headless)
-
-
-def fb_collect(fb):
-    from playwright.sync_api import sync_playwright
-    targets = [(p['name'], p['url'], p.get('assume_hama', True)) for p in fb.get('pages', []) if p.get('url')]
-    targets += [(f'فيسبوك — بحث: {q}', 'https://www.facebook.com/search/posts?q=' + quote(q)
-                 + '&filters=' + quote(FB_RECENT), False) for q in fb.get('searches', [])]
-    out = []
-    with sync_playwright() as p:
-        ctx = fb_context(p, fb.get('headless', True))
-        try:
-            page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            for name, url, assume in targets:
-                page.goto(url, wait_until='domcontentloaded', timeout=60000)
-                page.wait_for_timeout(6000)
-                if '/login' in page.url or page.locator('input[name="pass"]').count():
-                    raise FBLoggedOut()
-                got = {}
-                for step in range(fb.get('scrolls', 4) + 1):
-                    for btn in page.locator('div[role="button"]:text-is("عرض المزيد"), '
-                                            'div[role="button"]:text-is("See more")').all()[:15]:
-                        try:
-                            btn.click(timeout=1500)
-                        except Exception:
-                            pass
-                    page.wait_for_timeout(1200)
-                    # فيسبوك يفرّغ المنشورات البعيدة عن الشاشة، فنجمعها بعد كلّ تمرير
-                    for text, href in page.eval_on_selector_all('div[role="article"]', FB_JS):
-                        if len(text) > 60:
-                            href = re.sub(r'[?&]__(cft|tn)__.*$', '', href or '')
-                            m = re.search(r'/posts/(\w+)|story_fbid=(\w+)|[?&]fbid=(\d+)|/permalink/(\d+)', href)
-                            k = next(g for g in m.groups() if g) if m else fb_key(text)
-                            if k not in got or len(text) > len(got[k]['text']):
-                                got[k] = {'id': 'fb:' + k, 'key': k, 'text': text, 'date': fb_date(text),
-                                          'url': href or url, 'links': [], 'source_name': name,
-                                          'assume_hama': assume, 'strict_gov': not assume}
-                    page.mouse.wheel(0, 2500)
-                    page.wait_for_timeout(2500)
-                out += got.values()
-                page.wait_for_timeout(random.randint(3000, 8000))
-        finally:
-            ctx.close()
-    return out
-
-
-def fb_login():
-    from playwright.sync_api import sync_playwright
-    FB_PROFILE.mkdir(exist_ok=True)
-    with sync_playwright() as p:
-        ctx = fb_context(p, False)
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        page.goto('https://www.facebook.com/')
-        print('سجّل دخولك بالحساب الثانويّ في النافذة التي فُتحت، ثم أغلقها.')
-        try:
-            page.wait_for_event('close', timeout=0)
-        except Exception:
-            pass
-        try:
-            ctx.close()
-        except Exception:
-            pass
-
-
-def fb_find(q):
-    from playwright.sync_api import sync_playwright
-    with sync_playwright() as p:
-        ctx = fb_context(p, True)
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        page.goto('https://www.facebook.com/search/pages?q=' + quote(q), timeout=60000)
-        page.wait_for_timeout(7000)
-        rows = page.eval_on_selector_all('div[role="main"] a[href^="https://www.facebook.com/"]',
-                                         'els => els.map(a => [a.innerText.trim(), a.href.includes("profile.php") ? a.href.split("&")[0] : a.href.split("?")[0]])')
-        seen = set()
-        for t, h in rows:
-            if t and h not in seen and '/search/' not in h and len(t) > 3:
-                seen.add(h)
-                print(f'{t}\t{h}')
-        ctx.close()
-
-
 # ------------------------------------------------------------------ التشغيل
 def load_json(p, default):
     try:
@@ -917,19 +795,6 @@ def run():
             continue
         consider(items, src)
 
-    fb = cfg.get('facebook', {})
-    if fb.get('enabled') and FB_PROFILE.exists() and (fb.get('pages') or fb.get('searches')):
-        try:
-            consider(fb_collect(fb), {'name': 'فيسبوك'})
-            state['fail']['فيسبوك'] = 0
-            state['fb_logged_out'] = False
-        except FBLoggedOut:
-            if not state.get('fb_logged_out'):
-                tg_send(cfg, '⚠️ خرج حساب فيسبوك من الجلسة. شغّل الملفّ fb-login.cmd وسجّل الدخول مجدّدًا.')
-            state['fb_logged_out'] = True
-        except Exception as e:
-            note_fail(cfg, state, 'فيسبوك', e)
-
     far = datetime(1970, 1, 1, tzinfo=timezone.utc)
     found.sort(key=lambda r: r['item'].get('date') or far)
     sent = failed = 0
@@ -966,11 +831,7 @@ def run():
 
 if __name__ == '__main__':
     a = sys.argv[1:]
-    if a[:1] == ['--fb-login']:
-        fb_login()
-    elif a[:1] == ['--fb-find'] and len(a) > 1:
-        fb_find(a[1])
-    elif a[:1] == ['--test']:
+    if a[:1] == ['--test']:
         c = load_json(CFG_PATH, None)
         if c and ensure_chat_id(c):
             ok = tg_send(c, '✅ بوت الوظائف يعمل.')
