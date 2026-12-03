@@ -59,46 +59,47 @@ jobs:
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
 
       - name: فحص رمز البوت
-        if: steps.plan.outputs.mode != 'idle'
+        id: tg
+        # يمرّر وضع النبضة (scan/test/idle) بعد التحقّق من الرمز بأربع محاولات:
+        # ok:true يُفحص؛ ok:false (رمز مرفوض) خطأ يوقف التشغيل حتّى لا تضيع إعلانات؛
+        # ولا ردّ (انقطاع عابر في الاتّصال بتيلغرام) يجعل الوضع skip: تُتخطّى هذه النبضة بهدوء بلا تنبيه،
+        # وتفحص النبضة التالية لأنّ last_run لم يتغيّر.
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PLAN: ${{ steps.plan.outputs.mode }}
         run: |
+          if [ "$PLAN" = idle ]; then echo 'لا فحص في هذه النبضة.'; echo "mode=idle" >> "$GITHUB_OUTPUT"; exit 0; fi
           if [ -z "$TELEGRAM_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
             echo "::error::السرّ TELEGRAM_TOKEN أو TELEGRAM_CHAT_ID غير موجود. توقّف التشغيل قبل الفحص."
             exit 1
           fi
-          resp=$(curl -sS --max-time 30 "https://api.telegram.org/bot${TELEGRAM_TOKEN}/getMe" || true)
-          if ! printf '%s' "$resp" | python3 -c 'import json,sys; j=json.load(sys.stdin); assert j.get("ok"); print("البوت:", j["result"]["username"])'; then
-            echo "::error::رفض تيلغرام رمز البوت. توقّف التشغيل قبل الفحص حتّى لا تضيع إعلانات."
-            exit 1
-          fi
+          resp=$(curl -sS --max-time 30 --retry 3 --retry-delay 10 --retry-all-errors \
+                 "https://api.telegram.org/bot${TELEGRAM_TOKEN}/getMe" || true)
+          case "$resp" in
+            *'"ok":true'*)
+              echo "البوت يردّ: $(printf '%s' "$resp" | sed -n 's/.*"username":"\([^"]*\)".*/@\1/p')"
+              echo "mode=$PLAN" >> "$GITHUB_OUTPUT" ;;
+            *'"ok":false'*)
+              echo "::error::رفض تيلغرام رمز البوت: ${resp}. صحّح السرّ TELEGRAM_TOKEN. توقّف التشغيل قبل الفحص حتّى لا تضيع إعلانات."
+              exit 1 ;;
+            *)
+              echo "::warning::لم يردّ تيلغرام بعد أربع محاولات (والرمز لم يُرفض). تُتخطّى هذه النبضة، والتالية بعد ساعة تفحص."
+              echo "mode=skip" >> "$GITHUB_OUTPUT" ;;
+          esac
 
       - uses: actions/setup-python@v7
-        if: steps.plan.outputs.mode != 'idle'
+        if: steps.tg.outputs.mode == 'scan' || steps.tg.outputs.mode == 'test'
         with:
           python-version: '3.12'
           cache: pip
 
       - name: تثبيت المكتبات
-        if: steps.plan.outputs.mode != 'idle'
-        run: |
-          pip install -q -r requirements.txt
-          echo "PW_VERSION=$(python -c 'import importlib.metadata as m; print(m.version("playwright"))')" >> "$GITHUB_ENV"
-
-      - name: ذاكرة متصفّح chromium
-        if: steps.plan.outputs.mode == 'scan'
-        uses: actions/cache@v5
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ env.PW_VERSION }}
-
-      - name: تثبيت chromium (لا يُنزَّل إن كان في الذاكرة)
-        if: steps.plan.outputs.mode == 'scan'
-        run: python -m playwright install --only-shell chromium
+        if: steps.tg.outputs.mode == 'scan' || steps.tg.outputs.mode == 'test'
+        run: pip install -q -r requirements.txt
 
       - name: كتابة config.json من الأسرار
-        if: steps.plan.outputs.mode != 'idle'
+        if: steps.tg.outputs.mode == 'scan' || steps.tg.outputs.mode == 'test'
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -112,11 +113,12 @@ jobs:
           PY
 
       - name: رسالة اختبار
-        if: steps.plan.outputs.mode == 'test'
+        if: steps.tg.outputs.mode == 'test'
         run: python jobwatch.py --test
 
       - name: الفحص
-        if: steps.plan.outputs.mode == 'scan'
+        id: scan
+        if: steps.tg.outputs.mode == 'scan'
         env:
           # الحَكَم (ai.py). إن غاب المفتاح أو تعطّل حكمت القواعد كما كانت.
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -126,11 +128,21 @@ jobs:
         if: always()
         run: rm -f config.json
 
+      - name: نبضة الصحّة (اختياريّة)
+        # إن وُضع السرّ HEALTHCHECK_URL (رابط من خدمة مثل healthchecks.io) نُقر إليه بعد كلّ فحص ناجح
+        # (لا بعد النبضات الخاملة)، فتنبّهك تلك الخدمة إن سكت البوت يومًا. وبلا السرّ لا يُفعل شيء.
+        if: steps.scan.outcome == 'success'
+        env:
+          HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
+        run: |
+          [ -n "$HEALTHCHECK_URL" ] || { echo "لا رابط نبضة."; exit 0; }
+          curl -fsS -m 10 --retry 2 "$HEALTHCHECK_URL" > /dev/null || echo "لم تصل النبضة (لا يؤثّر في الفحص)."
+
       # إن فشل الفحص (أو ما قبله) نُبّه تيلغرام مرّةً واحدة، وتُعيد النبضات التالية المحاولة كلّ ساعة
       # (last_run لم يتغيّر). والعلامة scan_failing في state.json تمنع تكرار التنبيه، وأوّل فحص ناجح
-      # بعدها يرسل «عاد فحص الوظائف يعمل» ويمحوها.
+      # بعدها يرسل «عاد فحص الوظائف يعمل» ويمحوها. (لا تنبيه حين لم يردّ تيلغرام أصلًا: الوضع skip.)
       - name: تنبيه عند فشل الفحص
-        if: failure() && steps.plan.outputs.mode == 'scan'
+        if: failure() && steps.tg.outputs.mode == 'scan'
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -160,7 +172,7 @@ jobs:
           PY
 
       - name: حفظ state.json
-        if: always() && steps.plan.outputs.mode == 'scan'
+        if: always() && steps.tg.outputs.mode == 'scan'
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
