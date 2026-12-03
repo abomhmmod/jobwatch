@@ -236,27 +236,27 @@
       "max_pages": 3
     },
     {
-      "name": "سانا",
+      "name": "سانا (شواغر)",
       "type": "rss",
       "url": "https://sana.sy/?s=شواغر&feed=rss2"
     },
     {
-      "name": "سانا",
+      "name": "سانا (مسابقة)",
       "type": "rss",
       "url": "https://sana.sy/?s=مسابقة&feed=rss2"
     },
     {
-      "name": "سانا",
+      "name": "سانا (تعاقد)",
       "type": "rss",
       "url": "https://sana.sy/?s=تعاقد&feed=rss2"
     },
     {
-      "name": "سانا",
+      "name": "سانا (توظيف)",
       "type": "rss",
       "url": "https://sana.sy/?s=توظيف&feed=rss2"
     },
     {
-      "name": "سانا",
+      "name": "سانا (حماة حاجتها)",
       "type": "rss",
       "url": "https://sana.sy/?s=حماة+حاجتها&feed=rss2"
     },
@@ -268,25 +268,18 @@
       "split_ads": true
     },
     {
-      "name": "صحيفة الفداء",
+      "name": "صحيفة الفداء (شواغر)",
       "type": "rss",
       "url": "https://fedaa.alwehda.gov.sy/?s=شواغر&feed=rss2",
       "assume_hama": true,
       "split_ads": true
     },
     {
-      "name": "صحيفة الفداء",
+      "name": "صحيفة الفداء (مسابقة)",
       "type": "rss",
       "url": "https://fedaa.alwehda.gov.sy/?s=مسابقة&feed=rss2",
       "assume_hama": true,
       "split_ads": true
     }
-  ],
-  "facebook": {
-    "enabled": false,
-    "headless": true,
-    "scrolls": 4,
-    "pages": [],
-    "searches": []
-  }
+  ]
 }
