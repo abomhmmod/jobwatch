@@ -21,7 +21,7 @@
 
 ## أين أسراره
 في Settings ← Secrets and variables ← Actions:
-- `TELEGRAM_TOKEN`: رمز البوت.
+- `TELEGRAM_TOKEN`: رمز البوت @JobWatch1Bot «مراقب الوظائف» (منذ 2026-12-04؛ كان @jophamabot). نسخته المحلّيّة في `secrets	oken.txt` (لا تُرفع إلى GitHub).
 - `TELEGRAM_CHAT_ID`: رقم المحادثة التي تصلها الرسائل.
 - `GEMINI_API_KEY`: مفتاح الحَكَم (Gemini). إن غاب أو تعطّل حكمت القواعد وحدها، ولا يتوقّف البوت.
 - `HEALTHCHECK_URL` (اختياريّ): رابط «نبضة» من خدمة مثل healthchecks.io؛ يُقرع بعد كلّ فحص ناجح (لا بعد النبضات الخاملة)، فتنبّهك تلك الخدمة إن سكت البوت يومًا. بلا هذا السرّ لا يتغيّر شيء.
