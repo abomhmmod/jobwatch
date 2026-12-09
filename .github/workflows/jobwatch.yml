@@ -42,7 +42,7 @@ jobs:
       - name: هل حان موعد فحص؟
         id: plan
         # due.py: الرمز 0 افحص، و3 لا تفحص. وأيّ رمز غيرهما خطأ (سطر SLOTS لا يُفهم مثلًا)،
-        # فيفحص احتياطًا بدل أن يتوقّف الفحص بصمت، وينبّه الفحصُ تيلغرام (DUE_ERROR).
+        # فيفحص احتياطًا بدل أن يتوقّف الفحص بصمت، وينبّه الفحصُ تيليغرام (DUE_ERROR).
         run: |
           if [ "$TEST_NOTIFY" = true ]; then mode=test
           elif [ "$MANUAL" = true ]; then mode=scan; echo 'تشغيل يدويّ: فحص فوريّ.'
@@ -62,7 +62,7 @@ jobs:
         id: tg
         # يمرّر وضع النبضة (scan/test/idle) بعد التحقّق من الرمز بأربع محاولات:
         # ok:true يُفحص؛ ok:false (رمز مرفوض) خطأ يوقف التشغيل حتّى لا تضيع إعلانات؛
-        # ولا ردّ (انقطاع عابر في الاتّصال بتيلغرام) يجعل الوضع skip: تُتخطّى هذه النبضة بهدوء بلا تنبيه،
+        # ولا ردّ (انقطاع عابر في الاتّصال بتيليغرام) يجعل الوضع skip: تُتخطّى هذه النبضة بهدوء بلا تنبيه،
         # وتفحص النبضة التالية لأنّ last_run لم يتغيّر.
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
@@ -81,10 +81,10 @@ jobs:
               echo "البوت يردّ: $(printf '%s' "$resp" | sed -n 's/.*"username":"\([^"]*\)".*/@\1/p')"
               echo "mode=$PLAN" >> "$GITHUB_OUTPUT" ;;
             *'"ok":false'*)
-              echo "::error::رفض تيلغرام رمز البوت: ${resp}. صحّح السرّ TELEGRAM_TOKEN. توقّف التشغيل قبل الفحص حتّى لا تضيع إعلانات."
+              echo "::error::رفض تيليغرام رمز البوت: ${resp}. صحّح السرّ TELEGRAM_TOKEN. توقّف التشغيل قبل الفحص حتّى لا تضيع إعلانات."
               exit 1 ;;
             *)
-              echo "::warning::لم يردّ تيلغرام بعد أربع محاولات (والرمز لم يُرفض). تُتخطّى هذه النبضة، والتالية بعد ساعة تفحص."
+              echo "::warning::لم يردّ تيليغرام بعد أربع محاولات (والرمز لم يُرفض). تُتخطّى هذه النبضة، والتالية بعد ساعة تفحص."
               echo "mode=skip" >> "$GITHUB_OUTPUT" ;;
           esac
 
@@ -128,19 +128,9 @@ jobs:
         if: always()
         run: rm -f config.json
 
-      - name: نبضة الصحّة (اختياريّة)
-        # إن وُضع السرّ HEALTHCHECK_URL (رابط من خدمة مثل healthchecks.io) نُقر إليه بعد كلّ فحص ناجح
-        # (لا بعد النبضات الخاملة)، فتنبّهك تلك الخدمة إن سكت البوت يومًا. وبلا السرّ لا يُفعل شيء.
-        if: steps.scan.outcome == 'success'
-        env:
-          HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
-        run: |
-          [ -n "$HEALTHCHECK_URL" ] || { echo "لا رابط نبضة."; exit 0; }
-          curl -fsS -m 10 --retry 2 "$HEALTHCHECK_URL" > /dev/null || echo "لم تصل النبضة (لا يؤثّر في الفحص)."
-
-      # إن فشل الفحص (أو ما قبله) نُبّه تيلغرام مرّةً واحدة، وتُعيد النبضات التالية المحاولة كلّ ساعة
+      # إن فشل الفحص (أو ما قبله) نُبّه تيليغرام مرّةً واحدة، وتُعيد النبضات التالية المحاولة كلّ ساعة
       # (last_run لم يتغيّر). والعلامة scan_failing في state.json تمنع تكرار التنبيه، وأوّل فحص ناجح
-      # بعدها يرسل «عاد فحص الوظائف يعمل» ويمحوها. (لا تنبيه حين لم يردّ تيلغرام أصلًا: الوضع skip.)
+      # بعدها يرسل «عاد فحص الوظائف يعمل» ويمحوها. (لا تنبيه حين لم يردّ تيليغرام أصلًا: الوضع skip.)
       - name: تنبيه عند فشل الفحص
         if: failure() && steps.tg.outputs.mode == 'scan'
         env:
@@ -156,7 +146,7 @@ jobs:
           if s.get('scan_failing'):
               print('سبق التنبيه بهذا التعطّل.')
               raise SystemExit
-          text = ('⚠️ ' + os.environ['GITHUB_REPOSITORY'] + ': تعذّر فحص الوظائف في هذا التشغيل. '
+          text = ('⚠️ مراقب الوظائف: تعذّر فحص الوظائف في هذا التشغيل. '
                   'ستعيد النبضات التالية المحاولة كلّ ساعة، وسأخبرك حين يعود. التفاصيل في تبويب Actions.')
           data = urllib.parse.urlencode({'chat_id': os.environ['TELEGRAM_CHAT_ID'], 'text': text}).encode()
           try:
@@ -181,6 +171,19 @@ jobs:
           git commit -q -m "state: $(date '+%Y-%m-%d %H:%M')"
           for i in 1 2 3; do git pull -q --rebase origin main && git push -q origin HEAD:main && exit 0; sleep 5; done
           exit 1
+
+      - name: نبضة الصحّة (اختياريّة)
+        # إن وُضع السرّ HEALTHCHECK_URL (رابط من خدمة مثل healthchecks.io) نُقر إليه في آخر كلّ نبضة سليمة:
+        # نبضة خاملة (لم يحِن موعد)، أو فحص نجح وحُفظت حالته. فالنقرات تأتي كلّ ساعة تقريبًا لا أربع مرّات في اليوم
+        # (كانت بعد الفحوص وحدها، فيسكت الرابط من المساء إلى الصباح وتحسبه الخدمة عطلًا كلّ ليلة).
+        # ولا نقرة حين يفشل الفحص أو حفظ الحالة، ولا حين لم يردّ تيليغرام (skip)، ولا لرسالة الاختبار:
+        # فإن انقطعت السلسلة أو تتابع فشل الفحص سكت الرابط ونبّهتك الخدمة. وبلا السرّ لا يُفعل شيء.
+        if: success() && (steps.tg.outputs.mode == 'idle' || steps.scan.outcome == 'success')
+        env:
+          HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
+        run: |
+          [ -n "$HEALTHCHECK_URL" ] || { echo "لا رابط نبضة."; exit 0; }
+          curl -fsS -m 10 --retry 2 "$HEALTHCHECK_URL" > /dev/null || echo "لم تصل النبضة (لا يؤثّر في الفحص)."
 
   wake:
     # الإيقاظ الذاتيّ: بعد انتهاء النبضة ينتظر GitHub مدّة مؤقّت البيئة wake-60 (60 دقيقة؛ تُضبط من
@@ -208,11 +211,11 @@ jobs:
           # لتتابعت التشغيلات بلا توقّف.
           MIN_AGE: 300
         run: |
-          warn() {  # $1: سطر في سجلّ التشغيل، $2: تنبيه إلى تيلغرام
+          warn() {  # $1: سطر في سجلّ التشغيل، $2: تنبيه إلى تيليغرام
             echo "::error::$1"
             code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
               --data-urlencode "chat_id=${TG_CHAT}" \
-              --data-urlencode "text=⚠️ ${GITHUB_REPOSITORY}: $2") || true
+              --data-urlencode "text=⚠️ مراقب الوظائف: $2") || true
             echo "Telegram warning: HTTP ${code:-none}"
           }
           wf="${GITHUB_WORKFLOW_REF#*/.github/workflows/}"; wf="${wf%@*}"

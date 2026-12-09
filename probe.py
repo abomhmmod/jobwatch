@@ -28,23 +28,32 @@ def probe(src):
     if t == 'webpage':
         r = requests.get(src['url'], headers=UA, timeout=30)
         return src['url'], r.status_code, f"{len(r.content)} بايت"
+    if t == 'sytra':
+        url = src.get('url', 'https://sytra.me/api/v1/jobs')
+        r = requests.get(url, headers=UA, timeout=30)
+        try:
+            n = len(r.json()['data']['jobs'])
+        except Exception:
+            n = 'ليس JSON'
+        return url, r.status_code, f"{n} إعلانًا"
     return '?', None, 'نوع غير معروف'
 
 
-ok = bad = 0
-for i, s in enumerate(cfg['sources'], 1):
-    t0 = time.time()
-    try:
-        url, code, info = probe(s)
-        good = code == 200
-    except Exception as e:
-        url, code, info, good = s.get('url', s.get('channel', '')), None, type(e).__name__ + ': ' + str(e)[:120], False
-    ok += good; bad += not good
-    print(f"{i:02d} {'✅ وصل' if good else '❌ لم يصل'} | {code} | {time.time()-t0:4.1f}s | {s['name']} | {url} | {info}", flush=True)
+if __name__ == '__main__':
+    ok = bad = 0
+    for i, s in enumerate(cfg['sources'], 1):
+        t0 = time.time()
+        try:
+            url, code, info = probe(s)
+            good = code == 200
+        except Exception as e:
+            url, code, info, good = s.get('url', s.get('channel', '')), None, type(e).__name__ + ': ' + str(e)[:120], False
+        ok += good; bad += not good
+        print(f"{i:02d} {'✅ وصل' if good else '❌ لم يصل'} | {code} | {time.time()-t0:4.1f}s | {s['name']} | {url} | {info}", flush=True)
 
-for name, url in (('Telegram API', 'https://api.telegram.org'), ('Google Drive', 'https://drive.google.com'), ('bit.ly', 'https://bit.ly')):
-    try:
-        print(f"-- {name}: {requests.get(url, headers=UA, timeout=20).status_code}")
-    except Exception as e:
-        print(f"-- {name}: ❌ {type(e).__name__}")
-print(f"\nالخلاصة: وصل {ok}، لم يصل {bad}")
+    for name, url in (('Telegram API', 'https://api.telegram.org'), ('Google Drive', 'https://drive.google.com'), ('bit.ly', 'https://bit.ly')):
+        try:
+            print(f"-- {name}: {requests.get(url, headers=UA, timeout=20).status_code}")
+        except Exception as e:
+            print(f"-- {name}: ❌ {type(e).__name__}")
+    print(f"\nالخلاصة: وصل {ok}، لم يصل {bad}")

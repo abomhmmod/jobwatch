@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-JobWatch — متتبّع الوظائف الحكومية في حماة، يرسل الجديد إلى بوت تيلغرام.
+JobWatch · مراقب الوظائف — إعلانات التوظيف الحكوميّ التي تشمل حماة، إلى بوت تيليغرام.
 
   python jobwatch.py              فحص (يشغّله GitHub Actions؛ انظر .github/workflows/jobwatch.yml)
   python jobwatch.py --test       رسالة تجريبية إلى البوت
@@ -9,6 +9,7 @@ import email.utils, hashlib, html, io, json, logging, os, re, sys, time
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
@@ -19,7 +20,7 @@ BASE = Path(__file__).resolve().parent
 CFG_PATH, STATE_PATH = BASE / 'config.json', BASE / 'state.json'
 UA = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
                     '(KHTML, like Gecko) Chrome/130.0 Safari/537.36 Edg/130.0'}
-_handlers = [logging.FileHandler(BASE / 'jobwatch.log', encoding='utf-8')]
+_handlers = [logging.FileHandler(BASE / 'jobwatch.log', encoding='utf-8', delay=True)]
 if sys.stderr is not None:  # pythonw على ويندوز بلا stderr؛ وعلى الخادم يظهر السجلّ في سجلّات التشغيل
     _handlers.append(logging.StreamHandler(sys.stderr))
 logging.basicConfig(level=logging.INFO, handlers=_handlers, format='%(asctime)s %(levelname)s %(message)s')
@@ -161,7 +162,7 @@ def expired(dl, dt):
     return bool(dt and dt < datetime.now(timezone.utc) - timedelta(days=14))
 
 
-# ------------------------------------------------------------------ المصادر: تيلغرام
+# ------------------------------------------------------------------ المصادر: تيليغرام
 def tg_page(channel, q=None, before=None):
     params = {k: v for k, v in (('q', q), ('before', before)) if v}
     r = requests.get(f'https://t.me/s/{channel}', params=params, headers=UA, timeout=40)
@@ -298,31 +299,71 @@ def collect_tawzeef(src, cutoff, seen=frozenset()):
     return out
 
 
-# ------------------------------------------------------------------ المصادر: صفحة تُراقَب حتى تظهر فيها وظائف
-def page_text(doc):
-    """نصّ الصفحة كما يقرؤه الزائر: ما في <main> (وإلّا <body>)، بلا سكربتات ولا أنماط ولا قوالب،
+# ------------------------------------------------------------------ المصادر: صفحة وظائف، بطاقةٌ لكلّ وظيفة
+# عدّاد البطاقة: «ينتهي التقديم اليوم»، «... غدًا»، «... خلال 11 يومًا».
+PAGE_LEFT = R(r'ينتهي التقديم (اليوم|غدا|بعد غد|خلال (?:يومين|يوم|(\d+) (?:يوم|أيام)))')
+PAGE_LABEL = R(r'^عرض التفاصيل$')              # نصّ الزرّ في البطاقة، لا يُكتب في الرسالة
+LEGACY_PAGE = re.compile(r'page:[0-9a-f]{12}')  # بصمة الصفحة كلّها، كما كانت تُسجَّل قبل 2026-12-10
+
+
+def page_root(doc):
+    """الصفحة كما يقرؤها الزائر: ما في <main> (وإلّا <body>)، بلا سكربتات ولا أنماط ولا قوالب،
     فعبارة «لا توجد وظائف» التي تحملها ترجمات السكربت لا تُحسب إلّا إن ظهرت في الصفحة نفسها."""
     soup = BeautifulSoup(doc, 'html.parser')
     for t in soup(['script', 'style', 'noscript', 'template']):
         t.decompose()
-    root = soup.select_one('main') or soup.body or soup
-    return root.get_text('\n')
+    return soup.select_one('main') or soup.body or soup
+
+
+def page_deadline(line, today=None):
+    """آخر موعد من عدّاد البطاقة، أو None إن لم يُفهم. الصفحة تعدّ الأيّام بتاريخ UTC."""
+    m = PAGE_LEFT.search(norm(line))
+    if not m:
+        return None
+    days = int(m[2]) if m[2] else {'اليوم': 0, 'غدا': 1, 'بعد غد': 2, 'خلال يومين': 2, 'خلال يوم': 1}[m[1]]
+    return (today or datetime.now(timezone.utc).date()) + timedelta(days=days)
+
+
+def page_jobs(doc, src, seen=frozenset(), today=None):
+    """بطاقات الوظائف في الصفحة: لكلّ وظيفة رابطها (job_link)، ومعرّفها «pagejob:رابطها»، فلا تُرسل إلّا مرّة.
+
+    كانت الصفحة كلّها ببصمة واحدة، فتكرّر التنبيه نفسه بلا وظيفة جديدة (19 مرّة بين 2 و8/12/2026): الصفحة تبدّل
+    ترتيب المؤهّلات والجهات داخل البطاقة من طلبٍ إلى آخر («إجازة جامعيّة، ماجستير» ثمّ «ماجستير، إجازة جامعيّة»).
+    الترحيل: أوّل فحص يجد البصمة القديمة في الحالة يسجّل ما في الصفحة بلا رسائل (seed)، فقد نُبّه إليه من قبل.
+    والعلامة «pagejobs:رابط الصفحة» تُسجَّل في ذلك الفحص، فما يظهر بعدها جديدٌ يُرسل."""
+    root = page_root(doc)
+    stub = lambda i, **k: dict({'id': i, 'text': '', 'url': '', 'date': None, 'links': []}, **k)
+    mark = 'pagejobs:' + src['url']
+    migrating = mark not in seen and any(LEGACY_PAGE.fullmatch(x) for x in seen)
+    out, link, cards = [stub(mark, seed=True)], re.compile(src['job_link']), {}
+    for a in root.select('a[href]'):
+        if link.search(a['href']):
+            lines = [l.strip() for l in a.get_text('\n').splitlines() if l.strip()]
+            url = urljoin(src['url'], a['href'])
+            if len(lines) > len(cards.get(url, ())):  # للوظيفة أكثر من رابط؟ أوفاها نصًّا بطاقتُها
+                cards[url] = lines
+    if not cards:
+        if norm(src['empty_marker']) in norm(root.get_text('\n')):
+            return out
+        raise ValueError('لا روابط وظائف في الصفحة ولا عبارة «لا توجد وظائف»: تغيّر شكلها')
+    for url, lines in cards.items():
+        uid = 'pagejob:' + url
+        if uid in seen or migrating:
+            out.append(stub(uid, seed=migrating))  # ما زالت منشورة
+            continue
+        dl = next((d for d in (page_deadline(l, today) for l in lines) if d), None)
+        text = '\n'.join(l for l in lines if not PAGE_LABEL.match(norm(l)) and not (dl and PAGE_LEFT.search(norm(l))))
+        # لا تلميح «قد يناسب شهادتك»: البطاقة تذكر مستوى الشهادة (إجازة، معهد) لا اختصاصها
+        out.append({'id': uid, 'text': text, 'url': url, 'date': datetime.now(timezone.utc), 'links': [],
+                    'direct': {'scope': 'hama', 'deadline': dl, 'hint': None, 'kind': kind(norm(text))}})
+    return out
 
 
 def collect_webpage(src, cutoff, seen=frozenset()):
     # صفحة moad.gov.sy تأتي كاملةً من الخادم، فلا حاجة إلى متصفّح.
     r = requests.get(src['url'], headers=UA, timeout=60)
     r.raise_for_status()
-    text = page_text(r.text)
-    if norm(src['empty_marker']) in norm(text):
-        return []
-    body = text.split(src.get('start_after', ''), 1)[-1] if src.get('start_after') else text
-    # بصمة الصفحة كلّها لا أوّلها: وظيفة تُضاف في آخر القائمة تغيّرها أيضًا. وما يتغيّر فيها بلا جديد
-    # (ignore: عدّاد «ينتهي التقديم خلال 27 يومًا» ينقص كلّ يوم) لا يدخل البصمة، وإلّا تكرّر التنبيه نفسه كلّ يوم.
-    stable = re.sub(src['ignore'], ' ', body) if src.get('ignore') else body
-    return [{'id': 'page:' + fingerprint(stable), 'text': f"🆕 تغيّرت صفحة «{src['name']}» وظهر فيها محتوى جديد:\n{body}",
-             'url': src['url'], 'date': datetime.now(timezone.utc), 'links': [],
-             'direct': {'scope': 'hama', 'deadline': None, 'hint': None, 'kind': 'افتح الصفحة'}}]
+    return page_jobs(r.text, src, seen)
 
 
 # ------------------------------------------------------------------ المصادر: سيترا (دليل مستقلّ غير رسميّ)
@@ -596,7 +637,7 @@ def decide(it, src, t, pdf, job, gov, sc, v, pdf_cache):
             'deadline': dl, 'hint': hint, 'kind': kind(ktext)}
 
 
-# ------------------------------------------------------------------ تيلغرام: الإرسال
+# ------------------------------------------------------------------ تيليغرام: الإرسال
 NOISE = R(r'^(#\S+\s*)+$|^(أعجبني|تعليق|مشاركة|إرسال|عرض المزيد|See more|Like|Comment|Share)$')
 
 
@@ -607,7 +648,8 @@ def excerpt(text, n=900):
     return s if len(s) <= n else s[:n].rsplit(' ', 1)[0] + ' …'
 
 
-TG_MAX = 4000  # حدّ تيلغرام 4096 حرفًا، ويُترك هامش
+TG_MAX = 4000  # حدّ تيليغرام 4096 حرفًا، ويُترك هامش
+TEST_TEXT = '✅ اختبار: «مراقب الوظائف» يعمل.'
 
 
 def fmt(res, limit=TG_MAX):
@@ -681,7 +723,7 @@ def tg_send(cfg, text, parse_mode='HTML', silent=False):
         if not ra:
             log.error('send failed: %s', j)
             if parse_mode and j.get('error_code') == 400:
-                # رفض تيلغرام التنسيق أو الطول: تُرسل نصًّا خالصًا بدل أن تضيع
+                # رفض تيليغرام التنسيق أو الطول: تُرسل نصًّا خالصًا بدل أن تضيع
                 return tg_send(cfg, html.unescape(re.sub(r'<[^>]+>', '', text))[:4096], None, silent)
             return False
         time.sleep(ra + 1)
@@ -698,7 +740,7 @@ def ensure_chat_id(cfg):
             cfg['chat_id'] = ch['id']
             save_json(CFG_PATH, cfg)
             return True
-    print('لم أجد محادثة مع البوت: افتحه في تيلغرام واضغط Start ثم أعد التشغيل.')
+    print('لم أجد محادثة مع البوت: افتحه في تيليغرام واضغط Start ثم أعد التشغيل.')
     log.error('no chat_id yet')
     return False
 
@@ -731,6 +773,22 @@ def save_state(state, touched):
     save_json(STATE_PATH, out)
 
 
+def fail_key(src):
+    """مفتاح عدّاد تعطّل المصدر في الحالة: «اسمه|رابطه أو قناته»."""
+    return src['name'] + '|' + src.get('url', src.get('channel', ''))
+
+
+def migrate_fail(fail, sources):
+    """عدّادات التعطّل مفتاحها اسم المصدر، فإن تغيّر اسمه (صار «تيليغرام» بدل «تيلغرام» في 2026-12-10) انتقل
+    عدّاده إليه، فلا يُعاد تنبيه «لم يعمل في آخر 3 محاولات» بمصدرٍ نُبّه إليه. وما لم يعد مصدرًا يُحذف عدّاده."""
+    keys, out = {fail_key(s) for s in sources}, {}
+    for k, n in fail.items():
+        k = k.replace('تيلغرام', 'تيليغرام')
+        if k in keys:
+            out[k] = max(n, out.get(k, 0))
+    return out
+
+
 def note_fail(cfg, state, name, err):
     n = state['fail'].get(name, 0) + 1
     state['fail'][name] = n
@@ -744,7 +802,8 @@ def run():
     if not cfg or not ensure_chat_id(cfg):
         return
     state = load_json(STATE_PATH, {})
-    state.setdefault('seen', []); state.setdefault('codes', []); state.setdefault('fail', {})
+    state.setdefault('seen', []); state.setdefault('codes', [])
+    state['fail'] = migrate_fail(state.get('fail') or {}, cfg.get('sources', []))
     first = not state.get('first_done')
     state['seen_set'], state['codes_set'] = set(state['seen']), set(state['codes'])
     days = cfg.get('first_run_lookback_days', 30) if first else cfg.get('lookback_days', 5)
@@ -758,6 +817,9 @@ def run():
         for it in items:
             touched[it['id']] = None
             if it['id'] in state['seen_set'] or it['id'] in pending:
+                continue
+            if it.get('seed'):  # يُسجَّل بلا رسالة: علامة مصدر، أو ما نُبّه إليه قبل تغيير معرّفاته (page_jobs)
+                state['seen_set'].add(it['id'])
                 continue
             s = dict(src, assume_hama=it.get('assume_hama', src.get('assume_hama')))
             if it.get('direct'):
@@ -789,9 +851,9 @@ def run():
         try:
             items = {'telegram': collect_tg, 'rss': collect_rss, 'tawzeef': collect_tawzeef,
                      'webpage': collect_webpage, 'sytra': collect_sytra}[src['type']](src, cutoff, state['seen_set'])
-            state['fail'][src['name'] + '|' + src.get('url', src.get('channel', ''))] = 0
+            state['fail'][fail_key(src)] = 0
         except Exception as e:
-            note_fail(cfg, state, src['name'] + '|' + src.get('url', src.get('channel', '')), e)
+            note_fail(cfg, state, fail_key(src), e)
             continue
         consider(items, src)
 
@@ -809,8 +871,8 @@ def run():
             failed += 1
             log.error('not sent, will retry next scan: %s | %s', r['src'], r['item']['url'])
     if first:
-        tg_send(cfg, f'✅ بدأ تتبّع الوظائف الحكومية في حماة. أرسلت {sent} إعلانًا ما زال باب التقديم فيه '
-                     f'مفتوحًا من آخر {days} يومًا. من الآن سأرسل الجديد فقط.')
+        tg_send(cfg, f'✅ بدأ «مراقب الوظائف» يتابع إعلانات التوظيف الحكوميّ في حماة. أرسلت {sent} إعلانًا ما زال '
+                     f'باب التقديم فيه مفتوحًا من آخر {days} يومًا. من الآن سأرسل الجديد فقط.')
     # scan_failing يكتبه ملفّ التشغيل حين يفشل فحص وينبّه، فأوّل فحص ناجح بعده يخبر بعودته.
     if state.get('scan_failing') and tg_send(cfg, '✅ عاد فحص الوظائف يعمل.'):
         state.pop('scan_failing')
@@ -834,7 +896,7 @@ if __name__ == '__main__':
     if a[:1] == ['--test']:
         c = load_json(CFG_PATH, None)
         if c and ensure_chat_id(c):
-            ok = tg_send(c, '✅ بوت الوظائف يعمل.')
+            ok = tg_send(c, TEST_TEXT)
             print('ok' if ok else 'failed')
             sys.exit(0 if ok else 1)
         sys.exit(1)
