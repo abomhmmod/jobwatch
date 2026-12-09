@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """فحص الوصول: هل يصل هذا الخادم إلى كلّ مصدر في config.public.json؟ لا يرسل شيئًا ولا يغيّر الحالة."""
 import json, re, sys, time
+from pathlib import Path
 import requests
 
 UA = {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36'}
-cfg = json.load(open('config.public.json', encoding='utf-8'))
+# بجانب هذا الملفّ، لا في مجلّد التشغيل: فيعمل من أيّ مكانٍ شُغّل (والاختبارات في tests\ تستورده)
+cfg = json.loads((Path(__file__).resolve().parent / 'config.public.json').read_text(encoding='utf-8'))
 
 
 def probe(src):

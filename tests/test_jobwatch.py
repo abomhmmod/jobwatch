@@ -1,23 +1,25 @@
 # -*- coding: utf-8 -*-
-"""اختبارات «مراقب الوظائف» بلا شبكة ولا إرسال:   python -m unittest test_jobwatch
+"""اختبارات «مراقب الوظائف» بلا شبكة ولا إرسال:   py -3 tests\\test_jobwatch.py
 
 تغطّي ما أُصلح في 2026-12-10: صفحة الوظائف بطاقةً بطاقة (فلا يتكرّر تنبيهها)، وترحيل الحالة بلا رسائل،
 وعدّادات تعطّل المصادر بعد تصحيح أسمائها، والتسمية الواحدة، ونبضة الصحّة في كلّ نبضة سليمة."""
-import json, logging, re, tempfile, unittest
+import json, logging, re, sys, tempfile, unittest
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-import jobwatch as jw
-import ai, due, probe
+ROOT = Path(__file__).resolve().parent.parent     # مجلّد البوت: فيه البرنامج وملفّاته
+sys.path.insert(0, str(ROOT))
+
+import jobwatch as jw      # noqa: E402
+import ai, due, probe      # noqa: E402
 
 # الاختبارات لا تكتب jobwatch.log
 for _h in [h for h in logging.getLogger().handlers if isinstance(h, logging.FileHandler)]:
     logging.getLogger().removeHandler(_h)
 logging.disable(logging.CRITICAL)
 
-HERE = Path(__file__).resolve().parent
-CFG = json.loads((HERE / 'config.public.json').read_text(encoding='utf-8'))
+CFG = json.loads((ROOT / 'config.public.json').read_text(encoding='utf-8'))
 PAGE = next(s for s in CFG['sources'] if s['type'] == 'webpage')
 SITE = 'https://moad.gov.sy'
 TODAY = date(2026, 12, 9)
@@ -198,7 +200,7 @@ class State(unittest.TestCase):
 
     def test_no_dedupe_key_uses_a_source_name(self):
         """معرّفات ما أُرسل لا تحمل اسم المصدر، فتصحيح الأسماء لا يعيد إرسال شيء."""
-        real = json.loads((HERE / 'state.json').read_text(encoding='utf-8'))
+        real = json.loads((ROOT /'state.json').read_text(encoding='utf-8'))
         names = {s['name'] for s in CFG['sources']} | {s['name'].replace('تيليغرام', 'تيلغرام') for s in CFG['sources']}
         self.assertFalse([x for x in real['seen'] if any(n in x for n in names)])
         self.assertTrue(all(re.match(r'(tg|rss|tz|page|pagejob|pagejobs|sytra|fp):', x) for x in real['seen']))
@@ -240,13 +242,13 @@ class Naming(unittest.TestCase):
 
     def test_one_name_and_one_spelling(self):
         for f in self.FILES:
-            t = (HERE / f).read_text(encoding='utf-8')
+            t = (ROOT /f).read_text(encoding='utf-8')
             for bad in ('بوت الوظائف', 'متتبّع الوظائف', 'متتبع الوظائف', 'jophamabot'):
                 self.assertNotIn(bad, t, f)
             # الإملاء القديم لا يبقى إلّا في ترحيل مفاتيح الحالة
             self.assertEqual(t.count('تيلغرام'), 2 if f == 'jobwatch.py' else 0, f)
         self.assertIn('«مراقب الوظائف»', jw.TEST_TEXT)
-        guide = (HERE / 'اقرأني.md').read_text(encoding='utf-8')
+        guide = (ROOT /'اقرأني.md').read_text(encoding='utf-8')
         self.assertTrue(guide.startswith('# JobWatch · مراقب الوظائف'))
         heads = re.findall(r'^## (.+?)\s*$', guide, re.M)
         self.assertEqual(heads[:6], ['ماذا يفعل', 'أين يعمل ومتى', 'كيف أشغّله وأوقفه', 'أين أسراره',
@@ -257,7 +259,7 @@ class Naming(unittest.TestCase):
 
 class Pulse(unittest.TestCase):
     def test_heartbeat_on_every_healthy_pulse(self):
-        wf = (HERE / '.github/workflows/jobwatch.yml').read_text(encoding='utf-8')
+        wf = (ROOT /'.github/workflows/jobwatch.yml').read_text(encoding='utf-8')
         save, beat = wf.index('- name: حفظ state.json'), wf.index('- name: نبضة الصحّة')
         self.assertLess(save, beat)  # بعد حفظ الحالة لا قبله
         step = wf[beat: wf.index('\n  wake:')]
