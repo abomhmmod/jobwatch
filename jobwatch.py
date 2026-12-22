@@ -411,16 +411,18 @@ def collect_sytra(src, cutoff, seen=frozenset()):
         if uid in seen and (not due or uid + ':last' in seen):
             out += [stub(uid)] + ([stub(uid + ':last')] if due else [])
             continue
+        # المنصب قاموسٌ أو اسمٌ وحده (منذ 2026-12-09 كلاهما في القائمة نفسها)
+        positions = [p if isinstance(p, dict) else {'title': str(p)} for p in it.get('positions') or []]
         lines = [it['title'], f"الجهة: {it.get('entity') or '؟'}"]
         if it.get('apply_url'):
             lines.append(f"📝 التقديم: {it['apply_url']}")
         if it.get('details_url') and it['details_url'] != it.get('apply_url'):
             lines.append(f"📄 التفاصيل: {it['details_url']}")
-        for p in it.get('positions') or []:
-            lines.append('• ' + p['title'] + (f" (العدد: {p['count']})" if p.get('count') else '')
+        for p in positions:
+            lines.append('• ' + (p.get('title') or '؟') + (f" (العدد: {p['count']})" if p.get('count') else '')
                          + (f" — {p['qualification']}" if p.get('qualification') else ''))
         text = '\n'.join(lines)
-        ns = norm(' '.join(p.get('qualification') or '' for p in it.get('positions') or [])).replace(' ', '')
+        ns = norm(' '.join(p.get('qualification') or '' for p in positions)).replace(' ', '')
         hits = any(q in ns for q in QUAL)
         ann = it.get('announced')
         item = {'id': uid, 'text': text, 'url': it.get('page') or it.get('apply_url') or 'https://sytra.me/jobs',

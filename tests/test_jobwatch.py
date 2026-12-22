@@ -252,6 +252,13 @@ class Sources(Scan):
         with mock.patch.object(jw.requests, 'get', lambda *a, **k: Reply('<rss><channel></channel></rss>')):
             self.assertEqual(jw.collect_rss(src, None), [])
 
+    def test_sytra_positions_are_names_or_records(self):
+        job = {'slug': 's', 'title': 'مسابقة', 'governorates': ['حماة'], 'status': 'open', 'announced': '2026-12-09',
+               'positions': ['هيئة تدريسية', {'title': 'مدرّس', 'count': 2, 'qualification': 'لغة عربية'}]}
+        with mock.patch.object(jw.requests, 'get', lambda *a, **k: Reply(js={'data': {'jobs': [job]}})):
+            text = jw.collect_sytra({}, None)[0]['text']
+        self.assertIn('• هيئة تدريسية\n• مدرّس (العدد: 2) — لغة عربية', text)
+
     def test_broken_source_is_said_then_each_week_then_its_return(self):
         self.items = OSError('down')
         for _ in range(5):
