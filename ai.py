@@ -36,7 +36,9 @@ PROMPT = """أنت تفرز منشورات حكوميّة سوريّة لرجل�
   و"unknown" إن لم يُذكر المكان. (ذِكر دمشق مكانًا لصدور الكتاب أو للخبر ليس مكان عمل.)
 - low_only: صحيح إن كانت كلّ الوظائف المعلنة من الفئتين الرابعة والخامسة أو أعمالًا لا تطلب شهادة
   (سائق، حارس، عامل نظافة أو خدمات، مستخدم)، وخطأ إن كان بينها ما يطلب شهادة جامعيّة أو معهدًا أو ثانويّة.
-- deadline: آخر موعد للتقديم بصيغة YYYY-MM-DD إن ذُكر صراحةً، وإلّا null. (تاريخ اليوم: {today}؛ وإن ذُكر يوم وشهر بلا سنة فهو أقرب تاريخ قادم.)
+- deadline: آخر موعد للتقديم بصيغة YYYY-MM-DD إن ذُكر صراحةً، وإلّا null. (نُشر المنشور في {posted}، واليوم {today}.
+  «اليوم» و«غدًا» و«خلال أسبوع» في النصّ تُحسب من تاريخ النشر لا من اليوم. وإن ذُكر يوم وشهر بلا سنة فسنتُه التي تجعله أقرب تاريخٍ
+  إلى تاريخ النشر، ولو كان قد مضى.)
 - image_text: إن أُرفقت بالمنشور صور: ما فيها من الإعلان في جملةٍ أو جملتين بالعربيّة (الجهة، والوظائف، والمكان، والموعد)،
   أو null إن لم تُرفق صور أو لم يكن فيها إعلان. الصور جزءٌ من المنشور: احكم في الحقول السابقة بما في النصّ والصور معًا.
 - reason: جملة عربيّة قصيرة واحدة تقول لماذا حكمت بما حكمت.
@@ -98,6 +100,9 @@ _model = None
 _names = set()     # النماذج المتاحة للمفتاح
 _rested = set()    # القويّة التي تعذّرت في هذا التشغيل
 _down_until = 0.0  # بعد خطأ الحصّة اليوميّة لا يُعاد الطلب في هذا التشغيل
+BUDGET = 480       # أقصى ما يُنتظر الحَكَم في التشغيل كلّه (ثوانٍ)، فلا يبلغ الفحص حدّ وقته فيُقطع. None: بلا حدّ
+_spent = 0.0
+answered_by = None  # النموذج الذي أجاب آخر مرّة
 
 
 def _key():
@@ -154,7 +159,19 @@ def _images(urls):
 
 def _ask(parts, schema, check):
     """طلبٌ واحد يجيب بقاموسٍ على المخطّط، أو None إن تعذّر. check: حقلٌ لا بدّ منه في الجواب."""
-    global _down_until
+    global _spent, _down_until
+    t0 = time.time()
+    try:
+        return _ask_models(parts, schema, check)
+    finally:
+        _spent += time.time() - t0
+        if BUDGET and _spent > BUDGET and time.time() >= _down_until:
+            log.warning('AI is slow: %d s so far, not asked again in this run', _spent)
+            _down_until = time.time() + 3600
+
+
+def _ask_models(parts, schema, check):
+    global _down_until, answered_by
     if not _key() or time.time() < _down_until:
         return None
     body = {
@@ -173,13 +190,18 @@ def _ask(parts, schema, check):
                 continue
             v = _ask_once(m, body, check)
             if v is not None:
+                answered_by = m
                 return v
             _rested.add(m)
+    slow = 0
     for attempt in range(4):
+        if slow == 2:       # لم يردّ مرّتين (دقيقتان لكلٍّ منهما): لا يُنتظر أكثر
+            break
         try:
             r = requests.post(url, json=body, headers={'x-goog-api-key': _key()}, timeout=120)
         except requests.RequestException as e:
             log.warning('AI request failed: %s', type(e).__name__)
+            slow += isinstance(e, requests.Timeout)
             time.sleep(5 * (attempt + 1))
             continue
         if r.status_code == 200:
@@ -187,6 +209,7 @@ def _ask(parts, schema, check):
                 parts = r.json()['candidates'][0]['content']['parts']
                 v = json.loads(''.join(p.get('text', '') for p in parts))
                 if isinstance(v, dict) and check in v:
+                    answered_by = _model
                     return v
             except Exception as e:
                 log.warning('AI answer unreadable: %s', e)
@@ -227,11 +250,11 @@ def _ask_once(m, body, check):
     return None
 
 
-def judge(text, source='', images=()):
-    """قاموس الحكم، أو None إن تعذّر. images: روابط صور المنشور، تُرسل معه."""
+def judge(text, source='', images=(), posted=None):
+    """قاموس الحكم، أو None إن تعذّر. images: روابط صور المنشور، تُرسل معه. posted: تاريخ نشره."""
     if not _key() or time.time() < _down_until:
         return None
-    prompt = PROMPT.format(today=date.today().isoformat(), source=source,
+    prompt = PROMPT.format(today=date.today().isoformat(), posted=(posted or date.today()).isoformat(), source=source,
                            text=text[:MAX_CHARS] or '(لا نصّ؛ المنشور صورٌ وحدها)')
     return _ask([{'text': prompt}] + _images(images), SCHEMA, 'is_call')
 

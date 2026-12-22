@@ -122,6 +122,7 @@ jobs:
         env:
           # الحَكَم (ai.py). إن غاب المفتاح أو تعطّل حكمت القواعد كما كانت.
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        timeout-minutes: 15     # دون حدّ المهمّة (20): فالفحص البطيء يُعدّ فاشلًا ويُنبَّه عليه، ولا يُلغى بصمت
         run: python jobwatch.py
 
       - name: حذف config.json

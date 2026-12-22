@@ -10,6 +10,9 @@ on:
       model:
         description: 'اسم النموذج (فارغ = أوّل المتاح من القائمة في ai.py)'
         default: ''
+      max:
+        description: 'أكثر عدد أسئلة (من حصّة البوت اليوميّة نفسها)'
+        default: '60'
 permissions:
   contents: read
 jobs:
@@ -21,6 +24,7 @@ jobs:
       PYTHONUTF8: '1'
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       GEMINI_MODEL: ${{ inputs.model }}
+      AI_MAX: ${{ inputs.max }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

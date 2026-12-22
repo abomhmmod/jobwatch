@@ -4,7 +4,7 @@
 تغطّي ما أُصلح في 2026-12-10: صفحة الوظائف بطاقةً بطاقة (فلا يتكرّر تنبيهها)، وترحيل الحالة بلا رسائل،
 وعدّادات تعطّل المصادر بعد تصحيح أسمائها، والتسمية الواحدة، ونبضة الصحّة في كلّ نبضة سليمة."""
 import json, logging, re, sys, tempfile, unittest
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -126,7 +126,7 @@ class PageJobs(unittest.TestCase):
         self.assertIn('ينتهي التقديم قريباً', it['text'])
 
 
-class Run(unittest.TestCase):
+class Scan(unittest.TestCase):
     """run() كاملًا على حالةٍ في مجلّد مؤقّت، والإرسال مسجَّل لا مُرسَل."""
 
     def setUp(self):
@@ -150,6 +150,8 @@ class Run(unittest.TestCase):
     def read(self):
         return json.loads(self.state.read_text(encoding='utf-8'))
 
+
+class Run(Scan):
     def test_old_state_gets_no_message_then_one_per_new_job(self):
         old = ['tg:SyMOAD/1', 'page:bd32858b8757', 'page:93dc5c531d50']
         self.write(first_done=True, seen=old, codes=[], fail={})
@@ -189,6 +191,179 @@ class Run(unittest.TestCase):
             jw.run()
         self.assertEqual(self.read()['fail'], {'محافظة حماة (تيليغرام)|HamaGov1': 6})
         self.assertEqual(self.sent, [])  # نُبّه إليه عند 3، فلا يُعاد التنبيه
+
+
+class Reply:
+    def __init__(self, text='', url='https://t.me/s/x', status=200, js=None):
+        self.text, self.content, self.url, self.status_code, self.js = text, text.encode('utf-8'), url, status, js
+
+    def json(self):
+        return self.js
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise jw.requests.HTTPError(str(self.status_code))
+
+
+def ago(**k):
+    return datetime.now(timezone.utc) - timedelta(**k)
+
+
+class Sources(Scan):
+    """مصادر تعطّلت أو نقص جوابها، وحَكَمٌ لا يجيب."""
+    TG = {'name': 'وزارة التربية (تيليغرام)', 'type': 'telegram', 'channel': 'x', 'trusted_gov': True}
+
+    def setUp(self):
+        super().setUp()
+        self.items = []
+        self.use(self.TG)
+        self.key = jw.fail_key(self.TG)
+        for p in (mock.patch.object(jw, 'collect_tg', lambda src, cutoff, seen=frozenset(): self.collect()),
+                  mock.patch.object(jw.time, 'sleep', lambda s: None), mock.patch.object(ai, '_key', lambda: 'k'),
+                  mock.patch.object(ai, 'judge', lambda *a, **k: self.answer)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.answer = None
+        self.write(first_done=True, seen=[], codes=[], fail={})
+
+    def use(self, src):
+        self.cfg.write_text(json.dumps({'bot_token': 'x', 'chat_id': 1, 'sources': [src]}, ensure_ascii=False), encoding='utf-8')
+
+    def collect(self):
+        if isinstance(self.items, Exception):
+            raise self.items
+        return [dict(i) for i in self.items]
+
+    def test_a_closed_channel_is_a_failed_source(self):
+        with mock.patch.object(jw.requests, 'get', lambda *a, **k: Reply('<html></html>', url='https://t.me/x')):
+            self.assertRaises(ValueError, jw.tg_page, 'x')
+        with mock.patch.object(jw.requests, 'get', lambda *a, **k: Reply('<html></html>')):
+            self.assertRaises(ValueError, jw.tg_page, 'x')
+            self.assertEqual(jw.tg_page('x', q='#حماة'), [])         # بحثٌ بلا نتائج
+            self.assertEqual(jw.tg_page('x', before=20), [])         # آخر القناة
+
+    def test_other_empty_or_refused_answers(self):
+        src = {'url': 'https://a/', 'name': 'a'}
+        for f, bad in ((jw.collect_rss, Reply('<html>x</html>')), (jw.collect_tawzeef, Reply(js={'result': None})),
+                       (jw.collect_tawzeef, Reply(status=500, js={})), (jw.collect_sytra, Reply(js={'data': {'jobs': []}}))):
+            with mock.patch.object(jw.requests, 'get', lambda *a, **k: bad):
+                with self.assertRaises(Exception):
+                    f(src, None)
+        with mock.patch.object(jw.requests, 'get', lambda *a, **k: Reply('<rss><channel></channel></rss>')):
+            self.assertEqual(jw.collect_rss(src, None), [])
+
+    def test_broken_source_is_said_then_each_week_then_its_return(self):
+        self.items = OSError('down')
+        for _ in range(5):
+            jw.run()
+        self.assertEqual(len(self.sent), 1)
+        st = self.read()
+        st['told'][self.key] = ago(days=8).isoformat()
+        self.write(**st)
+        jw.run()
+        jw.run()
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn('ما زال معطّلًا', self.sent[1])
+        self.items = []
+        jw.run()
+        jw.run()
+        self.assertEqual(self.sent[2:], ['✅ عاد المصدر «وزارة التربية (تيليغرام)» يعمل.'])
+        self.assertEqual(self.read()['told'], {})
+
+    AD = 'تعلن وزارة التربية عن مسابقة لانتقاء مدرسين في حماة، يبدأ التقدّم'
+
+    def post(self, text=AD, **k):
+        return dict({'id': 'tg:x/1', 'text': text, 'url': 'https://t.me/x/1', 'date': ago(hours=3), 'links': [], 'images': []}, **k)
+
+    def test_a_rejected_ad_waits_for_the_judge(self):
+        self.items = [self.post()]
+        self.assertFalse(jw.is_job(jw.norm(self.AD)))
+        jw.run()
+        self.assertEqual((self.sent, self.read()['seen']), ([], []))
+        self.answer = {'is_call': True, 'employer': 'gov', 'place': 'hama', 'low_only': False, 'deadline': None, 'reason': 'إعلان'}
+        jw.run()
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('tg:x/1', self.read()['seen'])
+
+    def test_after_two_days_the_rules_decide(self):
+        self.items = [self.post(date=ago(days=3))]
+        jw.run()
+        self.assertEqual((self.sent, self.read()['seen']), ([], ['tg:x/1']))
+
+    def test_a_picture_never_read_is_told_on_its_last_day(self):
+        pic = self.post('صورة', images=['https://a/1.jpg'], date=ago(days=2))
+        self.items = [pic]
+        jw.run()
+        self.assertEqual((self.sent, self.read()['seen']), ([], []))
+        pic['date'] = ago(days=4, hours=6)
+        jw.run()
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('https://t.me/x/1', self.sent[0])
+        jw.run()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_job_without_its_details_is_tried_again_three_times(self):
+        src = {'name': 'بوابة', 'type': 'tawzeef'}
+        self.use(src)
+        job = {'id': 7, 'title': 'مدقّق لغوي', 'slug': 's7', 'company': {'companyName': 'وزارة الإعلام'}, 'publishedAt': '2026-01-01T00:00:00Z'}
+        full = [False]
+
+        def get(url, **k):
+            if url.endswith('List'):
+                return Reply(js={'result': {'items': [dict(job)]}})
+            return Reply(js={'result': dict(job, requirements='إجازة جامعية في اللغة العربية')}) if full[0] else Reply(status=502)
+        with mock.patch.object(jw.requests, 'get', get):
+            jw.run()
+            self.assertEqual((self.sent, self.read()['tries']), ([], {'tz:7': 1}))
+            full[0] = True
+            jw.run()
+            self.assertIn('قد يناسب شهادتك', self.sent[0])            # وتاريخ نشرها القديم لا يُسقطها: القائمة للمفتوح
+            self.assertEqual(self.read()['tries'], {})
+            self.write(first_done=True, seen=[], codes=[], fail={})
+            full[0] = False
+            for _ in range(4):
+                jw.run()
+            self.assertEqual(len(self.sent), 2)
+            self.assertIn('تعذّرت قراءة تفاصيلها', self.sent[1])
+
+
+class Judge(unittest.TestCase):
+    def setUp(self):
+        for k, v in (('_down_until', 0.0), ('_spent', 0.0), ('_model', 'fast'), ('_rested', set()), ('_names', set())):
+            p = mock.patch.object(ai, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(ai, '_key', lambda: 'k')
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_the_judge_knows_when_the_post_was_published(self):
+        asked = []
+        with mock.patch.object(ai, '_ask', lambda parts, *a: asked.append(parts[0]['text'])):
+            ai.judge('غدًا آخر يوم', posted=date(2026, 12, 20))
+        self.assertIn('نُشر المنشور في 2026-12-20، واليوم ' + date.today().isoformat(), asked[0])
+
+    def test_a_judge_that_does_not_answer_does_not_hold_the_scan(self):
+        clock, asked = [1000.0], []
+
+        def post(*a, timeout=0, **k):
+            asked.append(1)
+            clock[0] += timeout
+            raise ai.requests.ReadTimeout('slow')
+        with mock.patch.object(ai.requests, 'post', post), mock.patch.object(ai.time, 'time', lambda: clock[0]), \
+                mock.patch.object(ai.time, 'sleep', lambda s: clock.__setitem__(0, clock[0] + s)):
+            for _ in range(20):
+                self.assertIsNone(ai._ask([], {}, 'x'))
+        self.assertLess(clock[0] - 1000, 13 * 60)
+        self.assertLessEqual(len(asked), 6)
+
+
+class Place(unittest.TestCase):
+    def test_words_that_only_look_like_hama(self):
+        for t in ('مديرية التربية في حلب تعلن عن شواغر حماه الله', 'حماها الله من كلّ سوء، حلب', 'المظاهرات السلمية في حلب', 'تصوران في حلب'):
+            self.assertEqual(jw.scope(jw.norm(t)), 'other', t)
+        for t in ('شواغر بحماة', 'في محافظة حماة، وحلب', '#محافظة_حماة', 'وبحماة وحلب', 'مدينة السلمية', 'في سلمية', 'محردة'):
+            self.assertEqual(jw.scope(jw.norm(t)), 'hama', t)
 
 
 class State(unittest.TestCase):

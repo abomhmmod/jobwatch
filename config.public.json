@@ -229,7 +229,7 @@
     {
       "name": "الجهاز المركزي للرقابة المالية (تيليغرام)",
       "type": "telegram",
-      "channel": "CAFFControl",
+      "channel": "SyCAFFC",
       "trusted_gov": true,
       "assume_hama": false,
       "max_pages": 3

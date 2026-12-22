@@ -49,7 +49,13 @@ def R(p):
     return re.compile(norm(p))
 
 
-HAMA = R(r'(حماة|حماه)(?! (الوطن|الديار|الأقصى|الحق|المستقبل|الثورة|الحمى))|سلمية|مصياف|السقيلبية|محردة|صوران|طيبة الإمام|كفرزيتا|اللطامنة')
+# أسماء المحافظة وبلداتها كلماتٍ تامّة، وقد تسبقها «و» و«ب» و«ل»: فلا تُحسب «حماها» ولا «تصوران» ولا «حماه الله»،
+# ولا «السلمية» وصفًا (إلّا بعد «مدينة» ونحوها). والوصل بـ«_» في الوسوم (#محافظة_حماة) حدٌّ بين كلمتين.
+HAMA = R(r'(?<![^\W_])(و|ف)?(ب|ل|ك)?((حماة|حماه)(?! (الله|الوطن|الديار|الأقصى|الحق|المستقبل|الثورة|الحمى))'
+         r'|سلمية|مصياف|السقيلبية|محردة|صوران|طيبة الإمام|كفرزيتا|اللطامنة)(?![^\W_])'
+         r'|(مدينة|منطقة|ناحية|بلدية|مجلس مدينة|مشفى|مستشفى|مجمع|تربية)[ _]السلمية(?![^\W_])')
+# وفي ملفّات الشواغر تلتصق الكلمات أحيانًا («محافظةحماة»)، فلا تُشترط فيها حدود الكلمة
+HAMA_PDF = R(r'(حماة|حماه)(?! (الله|الوطن))|سلمية|مصياف|السقيلبية|محردة|صوران|طيبة الإمام|كفرزيتا|اللطامنة')
 # «مستخدم/مستخدمين» وظيفةً، لا «اسم المستخدم» ولا «الطريقة المستخدمة» في تعليمات التقديم.
 LOW = R(r'عامل نظافة|عمال نظافة|عامل خدمات|سائق|سائقين|حارس|حراس|(?<!اسم )(?<!اسم ال)مستخدم(ين)?(?!\w)'
         r'|عتالة|الفئة الرابعة|الفئة الخامسة')
@@ -167,8 +173,13 @@ def tg_page(channel, q=None, before=None):
     params = {k: v for k, v in (('q', q), ('before', before)) if v}
     r = requests.get(f'https://t.me/s/{channel}', params=params, headers=UA, timeout=40)
     r.raise_for_status()
+    found = BeautifulSoup(r.text, 'html.parser').select('div.tgme_widget_message')
+    # القناة المغلقة أو التي حُجب عرضها على الويب تُحوَّل إلى t.me/<اسمها> بلا منشورات: مصدرٌ متعطّل، لا «لا جديد».
+    # (وصفحة البحث q قد تخلو حقًّا، والصفحة الأقدم before آخرُ القناة.)
+    if '/s/' not in r.url or not (found or q or before):
+        raise ValueError('القناة لا تُعرض على الويب: أُغلقت أو تغيّر اسمها')
     out = []
-    for m in BeautifulSoup(r.text, 'html.parser').select('div.tgme_widget_message'):
+    for m in found:
         post, tx = m.get('data-post') or '', m.select_one('.tgme_widget_message_text')
         # صور المنشور: يقرؤها الحَكَم مع نصّه، فتفاصيل كثيرٍ من الإعلانات في صورتها وحدها
         images = [u[1] for u in (re.search(r"url\('([^']+)'\)", p.get('style', ''))
@@ -214,6 +225,8 @@ def _rss_tag(block, name):
 def collect_rss(src, cutoff, seen=frozenset()):
     r = requests.get(src['url'], headers=UA, timeout=40)
     r.raise_for_status()
+    if b'<channel' not in r.content:        # صفحةٌ لا خلاصة (والخلاصة الخالية من العناصر صحيحة: بحثٌ بلا نتائج)
+        raise ValueError('الردّ ليس خلاصة RSS')
     out = []
     for blk in re.findall(r'<item\b.*?</item>', r.content.decode('utf-8', 'replace'), re.S):
         title, link = html.unescape(_rss_tag(blk, 'title')), html.unescape(_rss_tag(blk, 'link'))
@@ -266,10 +279,11 @@ GOV_IND = {'الخدمات الحكومية', 'الإدارة المحلية و�
 
 
 def collect_tawzeef(src, cutoff, seen=frozenset()):
-    j = requests.get(TZ_API + 'List', params={'stateId': src.get('state_id', 14), 'page': 0,
-                                              'pageLength': 60}, headers=TZ_H, timeout=40).json()
+    r = requests.get(TZ_API + 'List', params={'stateId': src.get('state_id', 14), 'page': 0,
+                                              'pageLength': 60}, headers=TZ_H, timeout=40)
+    r.raise_for_status()
     out = []
-    for it in (j.get('result') or {}).get('items', []):
+    for it in r.json()['result']['items']:
         co = (it.get('company') or {}).get('companyName') or ''
         ind = (it.get('industry') or {}).get('name') or ''
         if not (GOV_CO.search(norm(co)) or ind in GOV_IND):
@@ -281,10 +295,15 @@ def collect_tawzeef(src, cutoff, seen=frozenset()):
             # عولج من قبل: يكفي معرّفه (ليُعرف أنّه ما زال منشورًا) بلا طلب تفاصيله
             out.append({'id': f"tz:{it['id']}", 'text': '', 'url': '', 'date': None, 'links': []})
             continue
+        partial = False
         try:
-            d = requests.get(TZ_API + 'Details', params={'id': it['id']}, headers=TZ_H, timeout=40).json()['result']
-        except Exception:
-            d = it
+            r = requests.get(TZ_API + 'Details', params={'id': it['id']}, headers=TZ_H, timeout=40)
+            r.raise_for_status()
+            d = r.json()['result']
+            d.get
+        except Exception as e:      # تُعاد في الفحوص التالية، ثمّ تُرسل بما في القائمة (انظر consider)
+            log.warning('tawzeef details %s: %s', it['id'], type(e).__name__)
+            d, partial = it, True
         desc = BeautifulSoup(d.get('description') or '', 'html.parser').get_text('\n').strip()
         req = BeautifulSoup(d.get('requirements') or '', 'html.parser').get_text('\n').strip()
         text = f"{it['title']} — {co}\n{desc}\n{req}".strip()
@@ -293,6 +312,7 @@ def collect_tawzeef(src, cutoff, seen=frozenset()):
         pub = it.get('publishedAt')
         out.append({'id': f"tz:{it['id']}", 'text': text, 'url': f"https://www.tawzeefportal.com/jobs/{it['slug']}",
                     'date': datetime.fromisoformat(pub.replace('Z', '+00:00')) if pub else None, 'links': [],
+                    'partial': partial,
                     'direct': {'scope': 'hama', 'deadline': date.fromisoformat(exp) if exp else deadline(norm(text)),
                                'hint': '🎯 قد يناسب شهادتك' if hits else None, 'kind': kind(norm(text))}})
         time.sleep(0.8)
@@ -374,7 +394,11 @@ SYTRA_LEFT = {0: 'اليوم', 1: 'غدًا', 2: 'بعد غد'}
 def collect_sytra(src, cutoff, seen=frozenset()):
     """إعلانات التوظيف في سيترا (sytra.me، بياناته برخصة CC BY 4.0 فيُذكر اسمه) التي تشمل المحافظة:
     بطاقة لكلّ إعلان بمناصبه وموعده وروابطه، ثمّ تذكير واحد حين يبقى على إغلاقه remind_days يومًا أو أقلّ."""
-    jobs = requests.get(src.get('url', SYTRA_JOBS), headers=UA, timeout=40).json()['data']['jobs']
+    r = requests.get(src.get('url', SYTRA_JOBS), headers=UA, timeout=40)
+    r.raise_for_status()
+    jobs = r.json()['data']['jobs']
+    if not jobs:                    # دليلٌ لسوريا كلّها لا يخلو من إعلان
+        raise ValueError('قائمة الوظائف فارغة')
     gov, remind, out = norm(src.get('governorate', 'حماة')), src.get('remind_days', 2), []
     stub = lambda i: {'id': i, 'text': '', 'url': '', 'date': None, 'links': []}  # ما زال منشورًا
     for it in jobs:
@@ -489,7 +513,7 @@ def analyse_pdf(text):
     count, match = 0, []
     for c in cards:
         cn = norm(' '.join(c))
-        if not (HAMA.search(cn) or ALL_GOV.search(cn)):
+        if not (HAMA_PDF.search(cn) or ALL_GOV.search(cn)):
             continue
         count += 1
         ns = cn.replace(' ', '')
@@ -522,7 +546,15 @@ def image_only(it, t):
 
 
 class JudgeUnavailable(Exception):
-    """منشورٌ لا تحكم فيه القواعد (إعلانه في صورته) وتعذّر الحَكَم: يُعاد في الفحص التالي ولا يُسجَّل."""
+    """تعذّر الحَكَم، ولا تكفي القواعد: إعلان المنشور في صورته، أو رفضته القواعد ولم يمضِ على نشره WAIT_JUDGE
+    (فقد يقبله الحَكَم): يُعاد في الفحص التالي ولا يُسجَّل."""
+
+
+WAIT_JUDGE = timedelta(days=2)
+
+
+def age(it):
+    return datetime.now(timezone.utc) - it['date'] if it.get('date') else timedelta(0)
 
 
 def evaluate(it, src, state, pending=frozenset(), judge=None):
@@ -548,9 +580,12 @@ def evaluate(it, src, state, pending=frozenset(), judge=None):
     trusted = bool(src.get('trusted_gov'))
     pdf_cache = {}
     by_rules = decide(it, src, t, pdf, is_job(t), trusted or is_gov(t), scope(t), None, pdf_cache)
-    v = (judge or ai.judge)(it['text'], it.get('source_name') or src['name'], images=it.get('images') or ())
-    if v is None and in_image:
-        if judge is None and ai._key():
+    v = (judge or ai.judge)(it['text'], it.get('source_name') or src['name'], images=it.get('images') or (),
+                            posted=it['date'].astimezone().date() if it.get('date') else None)
+    if v is None and by_rules is None:
+        # موعدٌ مضى صراحةً في النصّ لا يغيّره الحَكَم
+        if judge is None and ai._key() and (in_image or it.get('date') and age(it) < WAIT_JUDGE and not (
+                deadline(t) and expired(deadline(t), None))):
             raise JudgeUnavailable(it['id'])
         return None
     if v is None:
@@ -789,12 +824,43 @@ def migrate_fail(fail, sources):
     return out
 
 
+REMIND = timedelta(days=7)      # تذكيرٌ بالمصدر ما دام معطّلًا
+now_iso = lambda: datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+
 def note_fail(cfg, state, name, err):
+    """يعدّ إخفاق المصدر. وينبّه بعد ثلاثةٍ متتالية، ثمّ كلّ أسبوع. (told: وقت آخر تنبيهٍ وصل.)"""
     n = state['fail'].get(name, 0) + 1
     state['fail'][name] = n
     log.warning('source %s failed (%d): %s', name, n, err)
-    if n == 3:
-        tg_send(cfg, f'⚠️ المصدر «{html.escape(name.split("|")[0])}» لم يعمل في آخر 3 محاولات. سأستمرّ في المحاولة.')
+    if n < 3:
+        return
+    told, who = state.setdefault('told', {}), html.escape(name.split('|')[0])
+    if not told.get(name):
+        if tg_send(cfg, f'⚠️ المصدر «{who}» لم يعمل في آخر 3 محاولات. سأستمرّ في المحاولة.'):
+            told[name] = now_iso()
+    elif datetime.now(timezone.utc) - datetime.fromisoformat(told[name]) >= REMIND:
+        if tg_send(cfg, f'⚠️ المصدر «{who}» ما زال معطّلًا (منذ {n} محاولة)، فإعلاناته لا تصلك منه.'):
+            told[name] = now_iso()
+
+
+def note_ok(cfg, state, name):
+    state['fail'][name] = 0
+    if name in state.get('told', {}) and tg_send(cfg, f'✅ عاد المصدر «{html.escape(name.split("|")[0])}» يعمل.'):
+        state['told'].pop(name)
+
+
+def tell_unread(cfg, items):
+    """منشوراتٌ لم يستطع البوت قراءتها حتّى آخر مدّتها (تعذّر الحَكَم أيّامًا، أو خطأ): رسالةٌ صامتة واحدة بروابطها،
+    فلا تسقط بلا خبر. ويعيد معرّفات ما وصل خبره."""
+    done = set()
+    for i in range(0, len(items), 25):
+        part = items[i:i + 25]
+        lines = [f"• {html.escape(name)}: {html.escape(it['url'])}" for it, name in part]
+        if tg_send(cfg, f'🔕 <b>لم أستطع قراءة {len(part)} من المنشورات</b> (لم يُجب الحَكَم أيّامًا)، فقد يكون فيها إعلان:\n\n'
+                   + '\n'.join(lines), silent=True):
+            done |= {it['id'] for it, _ in part}
+    return done
 
 
 def run():
@@ -804,6 +870,10 @@ def run():
     state = load_json(STATE_PATH, {})
     state.setdefault('seen', []); state.setdefault('codes', [])
     state['fail'] = migrate_fail(state.get('fail') or {}, cfg.get('sources', []))
+    if 'told' not in state:         # قبل 2026-12-22 كان التنبيه عند 3 ولا يُكتب وقته
+        state['told'] = {k: now_iso() for k, n in state['fail'].items() if n >= 3}
+    state['told'] = {k: v for k, v in state['told'].items() if k in state['fail']}
+    state.setdefault('tries', {})   # وظيفةٌ تعذّرت تفاصيلها: عدد محاولاتها
     first = not state.get('first_done')
     state['seen_set'], state['codes_set'] = set(state['seen']), set(state['codes'])
     days = cfg.get('first_run_lookback_days', 30) if first else cfg.get('lookback_days', 5)
@@ -811,7 +881,8 @@ def run():
     # found: ما سيُرسل. pending: معرّفاته وبصماته، حتّى لا يُقبل مرّتين في هذا الفحص.
     # touched: كلّ ما ظهر في هذا الفحص (انظر save_state).
     # المرفوض يُسجَّل في seen فورًا، أمّا المقبول فلا يُسجَّل إلّا بعد وصول رسالته، فما لم يصل يُعاد في الفحص التالي.
-    found, pending, touched = [], set(), {}
+    found, pending, touched, unread = [], set(), {}, []
+    last_day = timedelta(days=days - 1)     # بعده يخرج المنشور من مدّة النظر
 
     def consider(items, src):
         for it in items:
@@ -823,9 +894,16 @@ def run():
                 continue
             s = dict(src, assume_hama=it.get('assume_hama', src.get('assume_hama')))
             if it.get('direct'):
-                if expired(it['direct'].get('deadline'), it.get('date')):
+                # قوائم الوظائف لا تعرض إلّا المفتوح: فما لا موعد له لا يُترك لقِدم تاريخه
+                if expired(it['direct'].get('deadline'), None):
                     state['seen_set'].add(it['id'])
                     continue
+                if it.get('partial') and state['tries'].get(it['id'], 0) < 3:
+                    state['tries'][it['id']] = state['tries'].get(it['id'], 0) + 1
+                    continue
+                state['tries'].pop(it['id'], None)
+                if it.get('partial'):
+                    it['direct']['hint'] = 'ℹ️ تعذّرت قراءة تفاصيلها وشروطها، افتح الرابط.'
                 pending.add(it['id'])
                 found.append(dict(it['direct'], item=it, src=src['name'], marks={it['id'], *it.get('also', ())},
                                   codes=set()))
@@ -834,9 +912,13 @@ def run():
                 res = evaluate(it, s, state, pending)
             except JudgeUnavailable:
                 log.info('judge unavailable, retry next scan: %s', it['id'])
+                if age(it) > last_day:
+                    unread.append((it, src['name']))
                 continue
             except Exception as e:
                 log.exception('evaluate %s: %s', it['id'], e)
+                if age(it) > last_day:
+                    unread.append((it, src['name']))
                 continue  # يُعاد الحكم عليه في الفحص التالي
             if res:
                 res['marks'].add(it['id'])
@@ -851,11 +933,12 @@ def run():
         try:
             items = {'telegram': collect_tg, 'rss': collect_rss, 'tawzeef': collect_tawzeef,
                      'webpage': collect_webpage, 'sytra': collect_sytra}[src['type']](src, cutoff, state['seen_set'])
-            state['fail'][fail_key(src)] = 0
         except Exception as e:
             note_fail(cfg, state, fail_key(src), e)
             continue
+        note_ok(cfg, state, fail_key(src))
         consider(items, src)
+        save_state(state, touched)      # فإن قُطع الفحص لم يُسأل الحَكَم ثانيةً عمّا حكم فيه
 
     far = datetime(1970, 1, 1, tzinfo=timezone.utc)
     found.sort(key=lambda r: r['item'].get('date') or far)
@@ -870,6 +953,8 @@ def run():
         else:
             failed += 1
             log.error('not sent, will retry next scan: %s | %s', r['src'], r['item']['url'])
+    if unread:
+        state['seen_set'] |= tell_unread(cfg, unread)
     if first:
         tg_send(cfg, f'✅ بدأ «مراقب الوظائف» يتابع إعلانات التوظيف الحكوميّ في حماة. أرسلت {sent} إعلانًا ما زال '
                      f'باب التقديم فيه مفتوحًا من آخر {days} يومًا. من الآن سأرسل الجديد فقط.')
@@ -884,6 +969,7 @@ def run():
             state['due_error'] = True
     else:
         state.pop('due_error', None)
+    state['tries'] = {k: n for k, n in state['tries'].items() if k in touched}
     state['first_done'] = True
     state['last_run'] = datetime.now().isoformat(timespec='seconds')
     save_state(state, touched)
