@@ -22,7 +22,7 @@
       "job_link": "/recruitment/jobs/[^/?#]+$"
     },
     {
-      "name": "سيترا — دليل مستقلّ غير رسميّ (sytra.me)",
+      "name": "سيترا — دليل مستقلّ غير رسميّ (jihat.org)",
       "type": "sytra",
       "governorate": "حماة",
       "remind_days": 2
@@ -69,7 +69,7 @@
     {
       "name": "وزارة التربية والتعليم (تيليغرام)",
       "type": "telegram",
-      "channel": "TrbyaGov",
+      "channel": "SyrMOEgov",
       "trusted_gov": true,
       "assume_hama": false,
       "max_pages": 3

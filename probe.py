@@ -31,7 +31,7 @@ def probe(src):
         r = requests.get(src['url'], headers=UA, timeout=30)
         return src['url'], r.status_code, f"{len(r.content)} بايت"
     if t == 'sytra':
-        url = src.get('url', 'https://sytra.me/api/v1/jobs')
+        url = src.get('url', 'https://jihat.org/api/v1/jobs')
         r = requests.get(url, headers=UA, timeout=30)
         try:
             n = len(r.json()['data']['jobs'])

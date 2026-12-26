@@ -57,8 +57,10 @@ HAMA = R(r'(?<![^\W_])(و|ف)?(ب|ل|ك)?((حماة|حماه)(?! (الله|ال�
 # وفي ملفّات الشواغر تلتصق الكلمات أحيانًا («محافظةحماة»)، فلا تُشترط فيها حدود الكلمة
 HAMA_PDF = R(r'(حماة|حماه)(?! (الله|الوطن))|سلمية|مصياف|السقيلبية|محردة|صوران|طيبة الإمام|كفرزيتا|اللطامنة')
 # «مستخدم/مستخدمين» وظيفةً، لا «اسم المستخدم» ولا «الطريقة المستخدمة» في تعليمات التقديم.
-LOW = R(r'عامل نظافة|عمال نظافة|عامل خدمات|سائق|سائقين|حارس|حراس|(?<!اسم )(?<!اسم ال)مستخدم(ين)?(?!\w)'
+LOW = R(r'عامل نظافة|عمال نظافة|عامل خدمات|عامل خدمة|سائق|سائقين|حارس|حراس|حرس منشآت|(?<!اسم )(?<!اسم ال)مستخدم(ين)?(?!\w)'
         r'|عتالة|الفئة الرابعة|الفئة الخامسة')
+# وظيفةٌ في بوّابة تطلب شهادةً دون الثانويّة (لا تُقرأ في المنشورات، ففيها فئاتٌ كثيرة معًا)
+BASIC = R(r'شهادة التعليم الأساسي|الشهادة الإعدادية|إعدادية|\(تاسع\)|يجيد القراءة')
 UNI = R(r'إجازة جامعية|إجازة في|جامعي|الفئة الأولى|ماجستير|دكتوراه|دبلوم دراسات عليا|مدرس|معلم')
 # «في مختلف المحافظات السورية» وصفٌ عامّ في ذيل الأخبار، لا يعني أنّ الإعلان يشمل كلّ المحافظات.
 ALL_GOV = R(r'(جميع|كافة|كل) ال?محافظات|(?<!مختلف )(?<!عدد من )(?<!بعض )المحافظات (كافة|السورية|جميعها)|جميع أنحاء')
@@ -198,6 +200,7 @@ def tg_page(channel, q=None, before=None):
 
 # كلّ دالّة جمع تأخذ: المصدر، وأقدم تاريخ يُجمع، وseen (ما عولج من قبل، فتستطيع أن تتخطّى العمل عليه).
 def collect_tg(src, cutoff, seen=frozenset()):
+    """src['newest']: تاريخ آخر منشورٍ في القناة، ولو كان أقدم من cutoff (انظر note_silent)."""
     items, before = [], None
     for _ in range(src.get('max_pages', 6)):
         page = tg_page(src['channel'], src.get('query'), before)
@@ -205,6 +208,8 @@ def collect_tg(src, cutoff, seen=frozenset()):
             break
         items += page
         dates = [i['date'] for i in page if i['date']]
+        if before is None and not src.get('query'):
+            src['newest'] = max(dates, default=None)
         if dates and min(dates) < cutoff:
             break
         before = min(int(i['id'].rsplit('/', 1)[1]) for i in page)
@@ -271,6 +276,17 @@ def fingerprint(t):
     return hashlib.sha1(re.sub(r'[\W_]+', '', body).encode('utf-8')).hexdigest()[:12]
 
 
+# رمز الشاغر في منصّة وزارة التنمية الإداريّة، ورقم مجموعة الإعلان فيها: يعرّفان الوظيفة والإعلان نفسيهما في كلّ المصادر
+VACANCY, GROUP = re.compile(r'(?<![A-Za-z0-9])MD\d{8}(?!\d)'), re.compile(r'[?&]group=(\d{6,})')
+EXTENDED = R(r'تمديد(?!ات)|يمدد|تمدد')
+
+
+def marks_of(it):
+    """(رموز الشواغر، أرقام المجموعات) في نصّ الإعلان وروابطه."""
+    t = ' '.join([it['text'], it.get('url') or '', *it.get('links', ())])
+    return set(VACANCY.findall(t)), {'group' + g for g in GROUP.findall(t)}
+
+
 # ------------------------------------------------------------------ المصادر: بوابة التوظيف (tawzeefportal)
 TZ_API = 'https://api.tawzeefportal.com/api/Seeker/Job/'
 TZ_H = dict(UA, **{'Accept-Language': 'ar', 'TenantId': '1'})
@@ -312,7 +328,7 @@ def collect_tawzeef(src, cutoff, seen=frozenset()):
         pub = it.get('publishedAt')
         out.append({'id': f"tz:{it['id']}", 'text': text, 'url': f"https://www.tawzeefportal.com/jobs/{it['slug']}",
                     'date': datetime.fromisoformat(pub.replace('Z', '+00:00')) if pub else None, 'links': [],
-                    'partial': partial,
+                    'partial': partial, 'ad': (it['title'], co),
                     'direct': {'scope': 'hama', 'deadline': date.fromisoformat(exp) if exp else deadline(norm(text)),
                                'hint': '🎯 قد يناسب شهادتك' if hits else None, 'kind': kind(norm(text))}})
         time.sleep(0.8)
@@ -375,6 +391,7 @@ def page_jobs(doc, src, seen=frozenset(), today=None):
         text = '\n'.join(l for l in lines if not PAGE_LABEL.match(norm(l)) and not (dl and PAGE_LEFT.search(norm(l))))
         # لا تلميح «قد يناسب شهادتك»: البطاقة تذكر مستوى الشهادة (إجازة، معهد) لا اختصاصها
         out.append({'id': uid, 'text': text, 'url': url, 'date': datetime.now(timezone.utc), 'links': [],
+                    'ad': (lines[0], lines[1] if len(lines) > 1 else ''),
                     'direct': {'scope': 'hama', 'deadline': dl, 'hint': None, 'kind': kind(norm(text))}})
     return out
 
@@ -387,12 +404,12 @@ def collect_webpage(src, cutoff, seen=frozenset()):
 
 
 # ------------------------------------------------------------------ المصادر: سيترا (دليل مستقلّ غير رسميّ)
-SYTRA_JOBS = 'https://sytra.me/api/v1/jobs'
+SYTRA_JOBS = 'https://jihat.org/api/v1/jobs'
 SYTRA_LEFT = {0: 'اليوم', 1: 'غدًا', 2: 'بعد غد'}
 
 
 def collect_sytra(src, cutoff, seen=frozenset()):
-    """إعلانات التوظيف في سيترا (sytra.me، بياناته برخصة CC BY 4.0 فيُذكر اسمه) التي تشمل المحافظة:
+    """إعلانات التوظيف في سيترا (jihat.org، وكان sytra.me؛ بياناته برخصة CC BY 4.0 فيُذكر اسمه) التي تشمل المحافظة:
     بطاقة لكلّ إعلان بمناصبه وموعده وروابطه، ثمّ تذكير واحد حين يبقى على إغلاقه remind_days يومًا أو أقلّ."""
     r = requests.get(src.get('url', SYTRA_JOBS), headers=UA, timeout=40)
     r.raise_for_status()
@@ -425,7 +442,7 @@ def collect_sytra(src, cutoff, seen=frozenset()):
         ns = norm(' '.join(p.get('qualification') or '' for p in positions)).replace(' ', '')
         hits = any(q in ns for q in QUAL)
         ann = it.get('announced')
-        item = {'id': uid, 'text': text, 'url': it.get('page') or it.get('apply_url') or 'https://sytra.me/jobs',
+        item = {'id': uid, 'text': text, 'url': it.get('page') or it.get('apply_url') or 'https://jihat.org/jobs',
                 'date': datetime.fromisoformat(ann + 'T12:00:00+00:00') if ann else None, 'links': [],
                 'direct': {'scope': 'all' if len(govs) >= 13 else 'hama', 'deadline': dl,
                            'hint': '🎯 قد يناسب شهادتك' if hits else None, 'kind': kind(norm(text))}}
@@ -577,6 +594,8 @@ def evaluate(it, src, state, pending=frozenset(), judge=None):
     fp = 'fp:' + (it.get('key') or fingerprint(it['text']))
     codes = set(re.findall(r'(?:hiring|applying)\d{6,}', it['text'] + ' ' + ' '.join(links)))
     hiring = {c for c in codes if c.startswith('hiring')}
+    if not EXTENDED.search(t):      # تمديد الموعد خبرٌ جديد بالإعلان نفسه
+        hiring |= marks_of(it)[1]
     if fp in state['seen_set'] or fp in pending or hiring & (state['codes_set'] | pending):
         return None
     trusted = bool(src.get('trusted_gov'))
@@ -689,6 +708,29 @@ TG_MAX = 4000  # حدّ تيليغرام 4096 حرفًا، ويُترك هامش
 TEST_TEXT = '✅ اختبار: «مراقب الوظائف» يعمل.'
 
 
+def merge_ads(found):
+    """وظائف البوّابة الواحدة التي ظهرت معًا لجهةٍ واحدة وبموعدٍ واحد إعلانٌ واحد: رسالةٌ واحدة فيها كلّ وظيفةٍ برابطها."""
+    groups, out = {}, []
+    for r in found:
+        ad = r['item'].get('ad')
+        key = (r['src'], ' '.join(sorted(re.split(r'\s*،\s*', norm(ad[1])))), r['deadline']) if ad and ad[1] else id(r)
+        if len(groups.get(key, ())) in (0, 12):     # اثنتا عشرة وظيفة في الرسالة على الأكثر، لتتّسع لها بروابطها
+            groups[key] = []
+            out.append(groups[key])
+        groups[key].append(r)
+    for i, g in enumerate(out):
+        if len(g) == 1:
+            out[i] = g[0]
+            continue
+        text = '\n'.join([f"{len(g)} وظائف — {g[0]['item']['ad'][1]}" if len(g) > 2 else f"وظيفتان — {g[0]['item']['ad'][1]}"]
+                         + [f"• {r['item']['ad'][0]}{' 🎯' if r['hint'] else ''}\n{r['item']['url']}" for r in g])
+        out[i] = dict(g[0], item=dict(g[0]['item'], text=text, url=g[0].get('page') or g[0]['item']['url'], room=2800),
+                      hint=next((r['hint'] for r in g if r['hint']), None),
+                      kind=next((r['kind'] for r in g if r['kind'] != 'غير مذكور'), g[0]['kind']),
+                      marks=set().union(*(r['marks'] for r in g)), codes=set().union(*(r['codes'] for r in g)))
+    return out
+
+
 def fmt(res, limit=TG_MAX):
     """نصّ الرسالة. إن طال قُصِّر المقتطف ثمّ التلميح، ويبقى الرابط في آخرها."""
     it, e = res['item'], html.escape
@@ -715,7 +757,7 @@ def fmt(res, limit=TG_MAX):
         return '\n\n'.join(x for x in [head, e(excerpt(it['text'], n))] + info + ([e(hint)] if hint else []) + tail if x)
 
     hint = res['hint'] or ''
-    for n in (900, 500, 200):
+    for n in (it.get('room', 900), 900, 500, 200):
         msg = build(n, hint)
         if len(msg) <= limit:
             return msg
@@ -852,6 +894,22 @@ def note_ok(cfg, state, name):
         state['told'].pop(name)
 
 
+SILENT_DAYS = 40
+
+
+def note_silent(cfg, state, src):
+    """قناةٌ مفتوحة لم تنشر منذ SILENT_DAYS يومًا لعلّها تُركت إلى غيرها (قناة وزارة التربية القديمة، 2026-08): يُنبَّه
+    إليها مرّةً واحدة، ثمّ حين تعود وتسكت من جديد."""
+    name, newest, silent = fail_key(src), src.get('newest'), state.setdefault('silent', {})
+    if not newest:
+        return
+    if datetime.now(timezone.utc) - newest < timedelta(days=SILENT_DAYS):
+        silent.pop(name, None)
+    elif name not in silent and tg_send(cfg, f"🔇 «{html.escape(src['name'])}» لم تنشر شيئًا منذ {newest:%d/%m/%Y}. "
+                                             'لعلّ الجهة انتقلت إلى قناةٍ أخرى: https://t.me/' + src['channel']):
+        silent[name] = now_iso()
+
+
 def tell_unread(cfg, items):
     """منشوراتٌ لم يستطع البوت قراءتها حتّى آخر مدّتها (تعذّر الحَكَم أيّامًا، أو خطأ): رسالةٌ صامتة واحدة بروابطها،
     فلا تسقط بلا خبر. ويعيد معرّفات ما وصل خبره."""
@@ -900,15 +958,23 @@ def run():
                 if expired(it['direct'].get('deadline'), None):
                     state['seen_set'].add(it['id'])
                     continue
+                t, (vac, grp) = norm(it['text']), marks_of(it)
+                told = state['codes_set'] | pending
+                # أُرسلت من مصدرٍ آخر: الوظيفة برمزها، أو الإعلان كلّه برقم مجموعته (والتذكير بالإغلاق يبقى)
+                again = not it['id'].endswith(':last') and (vac and vac <= told or grp and grp <= told)
+                if again or (LOW.search(t) or BASIC.search(t)) and not UNI.search(t):
+                    log.info('%s: %s', 'already sent' if again else 'low category', it['url'])
+                    state['seen_set'].update({it['id'], *([] if again else it.get('also', ()))})
+                    continue
                 if it.get('partial') and state['tries'].get(it['id'], 0) < 3:
                     state['tries'][it['id']] = state['tries'].get(it['id'], 0) + 1
                     continue
                 state['tries'].pop(it['id'], None)
                 if it.get('partial'):
                     it['direct']['hint'] = 'ℹ️ تعذّرت قراءة تفاصيلها وشروطها، افتح الرابط.'
-                pending.add(it['id'])
+                pending.update({it['id']}, vac, grp)
                 found.append(dict(it['direct'], item=it, src=src['name'], marks={it['id'], *it.get('also', ())},
-                                  codes=set()))
+                                  codes=vac | grp, page=src.get('url')))
                 continue
             try:
                 res = evaluate(it, s, state, pending)
@@ -939,11 +1005,13 @@ def run():
             note_fail(cfg, state, fail_key(src), e)
             continue
         note_ok(cfg, state, fail_key(src))
+        note_silent(cfg, state, src)
         consider(items, src)
         save_state(state, touched)      # فإن قُطع الفحص لم يُسأل الحَكَم ثانيةً عمّا حكم فيه
 
     far = datetime(1970, 1, 1, tzinfo=timezone.utc)
     found.sort(key=lambda r: r['item'].get('date') or far)
+    found = merge_ads(found)
     sent = failed = 0
     for r in found:
         if tg_send(cfg, fmt_quiet(r), silent=True) if r.get('quiet') else tg_send(cfg, fmt(r)):

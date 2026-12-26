@@ -179,6 +179,44 @@ class Run(Scan):
         jw.run()
         self.assertEqual(len(self.sent), 2)
 
+    def test_jobs_of_one_ad_come_in_one_message(self):
+        who = 'وزارة الأشغال العامة والإسكان، مركز التدريب المهني في حماة'
+        jobs = [card(f'MD260016{n}', f'مدرّب مهني {n}', who, 'الفئة الثانية', 'شاغر واحد متاح', 'معهد متوسط', 'ينتهي التقديم خلال 5 أيام')
+                for n in range(47, 60)]
+        low = card('MD26001700', 'حرس منشآت', who, 'الفئة الخامسة', 'شاغر', 'شهادة التعليم الأساسي (تاسع)', 'ينتهي التقديم خلال 5 أيام')
+        self.write(first_done=True, seen=[MARK], codes=[], fail={})
+        self.html = page(*jobs, low, C)
+        jw.run()
+        self.assertEqual(len(self.sent), 3)                 # 12 ثمّ واحدة، والمحاسب لجهةٍ أخرى
+        self.assertIn('12 وظائف — ' + who, self.sent[0])
+        self.assertTrue(all(f'MD260016{n}' in self.sent[0] for n in range(47, 59)))
+        self.assertFalse(any('حرس' in m for m in self.sent))  # دون الثانويّة لا يُرسل
+        self.assertIn(ID('MD26001700'), self.read()['seen'])
+        self.assertIn('MD26001650', self.read()['codes'])
+
+    def test_what_was_sent_from_the_ministry_is_not_sent_again(self):
+        item = lambda i, text, url='https://x/' + 'a', **k: dict({'id': i, 'text': text, 'url': url, 'date': None, 'links': [],
+                'direct': {'scope': 'hama', 'deadline': None, 'hint': None, 'kind': 'تعاقد'}}, **k)
+        got = [item('tz:1', 'مدرّب، رمز الشاغر: MD26001650.'), item('tz:2', 'محاسب، رمز الشاغر: MD26001777.'),
+               item('sytra:a', 'مراكز التدريب\n📝 التقديم: https://moad.gov.sy/recruitment/jobs?group=26121701'),
+               item('sytra:a:last', '⏰ تذكير: https://moad.gov.sy/recruitment/jobs?group=26121701')]
+        self.write(first_done=True, seen=[MARK], codes=['MD26001650', 'group26121701'], fail={})
+        with mock.patch.object(jw, 'collect_webpage', lambda *a: got):
+            jw.run()
+        self.assertEqual(len(self.sent), 2)
+        self.assertTrue('محاسب' in self.sent[0] and 'تذكير' in self.sent[1])
+        self.assertEqual(jw.marks_of({'text': 'MD26001650', 'links': ['https://moad.gov.sy/recruitment/jobs?group=26121701']}),
+                         ({'MD26001650'}, {'group26121701'}))
+        self.assertTrue(jw.EXTENDED.search(jw.norm('تمديد مهلة التقديم')) and not jw.EXTENDED.search(jw.norm('تمديدات صحية')))
+
+    def test_a_channel_left_behind_is_told_once(self):
+        src, state = {'name': 'وزارة', 'type': 'telegram', 'channel': 'old'}, {}
+        old, new = datetime.now(timezone.utc) - timedelta(days=90), datetime.now(timezone.utc)
+        for d in (old, old, new, old):
+            jw.note_silent({}, state, dict(src, newest=d))
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn('t.me/old', self.sent[0])
+
     def test_fail_counters_follow_the_renamed_sources(self):
         src = {'name': 'محافظة حماة (تيليغرام)', 'type': 'telegram', 'channel': 'HamaGov1'}
         self.cfg.write_text(json.dumps({'bot_token': 'x', 'chat_id': 1, 'sources': [src]}, ensure_ascii=False), encoding='utf-8')
@@ -410,7 +448,7 @@ class Config(unittest.TestCase):
                 url, code, info = probe.probe(s)
                 self.assertEqual(code, 200, s['name'])
             url, code, info = probe.probe({'type': 'sytra', 'name': 's'})
-        self.assertEqual((url, info), ('https://sytra.me/api/v1/jobs', '3 إعلانًا'))
+        self.assertEqual((url, info), ('https://jihat.org/api/v1/jobs', '3 إعلانًا'))
 
     def test_strong_models(self):
         self.assertNotIn('gemini-2.5-flash', ai.STRONG)  # 404 في كلّ فحص بلغه (سجلّات 8 و9/12/2026)
